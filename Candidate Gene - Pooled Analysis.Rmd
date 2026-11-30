@@ -1,0 +1,3017 @@
+---
+title: "Try"
+author: "Saba Majidi"
+date: "2026-03-04"
+output: html_document
+---
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+GSE22255 - Affymetrix GPL570
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE)
+
+# ---- 1) Install BiocManager if needed ----
+if (!requireNamespace("BiocManager", quietly = TRUE)) {
+  install.packages("BiocManager")
+}
+
+# ---- 2) CRAN packages (install if missing) ----
+cran_pkgs <- c("tidyverse", "ggplot2", "ggrepel", "matrixStats")
+to_install_cran <- cran_pkgs[!vapply(cran_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(to_install_cran) > 0) install.packages(to_install_cran)
+
+# ---- 3) Bioconductor packages (install if missing) ----
+bioc_pkgs <- c(
+  "GEOquery", "limma", "oligo",
+  "pd.hg.u133.plus.2",   # platform design for GPL570 (Affy U133 Plus 2.0)
+  "hgu133plus2.db",      # annotation mapping
+  "annotate",
+  "preprocessCore"       # provides normalize.quantiles()
+)
+
+to_install_bioc <- bioc_pkgs[!vapply(bioc_pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(to_install_bioc) > 0) {
+  BiocManager::install(to_install_bioc, ask = FALSE, update = FALSE)
+}
+
+# ---- 4) Load libraries (quietly) ----
+suppressPackageStartupMessages({
+  library(GEOquery)
+  library(limma)
+  library(oligo)
+  library(pd.hg.u133.plus.2)
+  library(hgu133plus2.db)
+  library(annotate)
+  library(preprocessCore)
+  library(tidyverse)
+  library(ggplot2)
+  library(ggrepel)
+  library(matrixStats)
+  library(ggVennDiagram)
+  library(dplyr)
+})
+```
+
+# Downloading the database
+```{r}
+library(GEOquery)
+setwd("~/Desktop/030426")
+gse22255 <- getGEO("GSE22255", GSEMatrix = TRUE, destdir = ".")
+# Load the local matrix file
+gse22255_matrix <- getGEO(filename = "GSE22255_series_matrix.txt" )
+# Extracting expression matrix (40 samples)
+gse22255_expr <- exprs(gse22255_matrix)
+
+pdf("GSE22255-Raw Data Boxplot.pdf", width = 10, height = 6)
+
+boxplot(gse22255_expr,
+        main = "Raw Expression Values (GSE22255)",
+        col = "#00BFC4",
+        las = 2,
+        cex.axis = 0.7,
+        ylab = "Log2 Expression",
+        outline = FALSE)
+
+dev.off()
+
+# the expressions are already somewhat normalized
+```
+
+# Normalization of the raw data
+```{r}
+#quantile normalization
+gse22255_normal <- limma::normalizeBetweenArrays(as.matrix(gse22255_expr), method = "quantile")
+
+# keep dimnames
+rownames(gse22255_normal) <- rownames(gse22255_expr)
+colnames(gse22255_normal) <- colnames(gse22255_expr)
+
+pdf("GSE22255-Normalized Data Boxplot.pdf", width = 10, height = 6)
+
+boxplot(gse22255_normal,
+        main = "Quantile-normalized Expression Values (GSE22255)",
+        col = "#00BFC4",
+        las = 2,
+        cex.axis = 0.7,
+        ylab = "Log2 Expression",
+        outline = FALSE)
+dev.off()
+```
+
+# Creating a PCA plot (without covariants)
+```{r}
+# extracting the phenotypes (stroke vs control)
+gse22255_pheno <- pData(gse22255_matrix)
+group_label <- gse22255_pheno$`affected status (disease state):ch1`
+
+# performing PCA
+# original data => columns = variables & rownames = sampels but we have to transpose them
+gse22255_pca <- prcomp(t(gse22255_normal), scale. = TRUE)
+# calculating the variance
+pca_variance <- round(summary(gse22255_pca)$importance[2, 1:2] * 100, 1)
+
+# creating the PCA plot
+unique_groups <- unique(group_label)
+group_colors <- c(
+  "control" = adjustcolor("#00BFC4", alpha.f = 0.8),
+  "stroke"  = adjustcolor("#F8766D", alpha.f = 0.8)
+)
+
+pdf("GSE22255-Raw PCA Plot.pdf", width = 10, height = 6)
+{
+  # Plot
+plot(gse22255_pca$x[,1], gse22255_pca$x[,2],
+     xlab = paste0("PC1 (", pca_variance[1], "%)"),
+     ylab = paste0("PC2 (", pca_variance[2], "%)"),
+     main = "PCA Plot of Normalized Data in GSE22255",
+     pch = 19, 
+     col = group_colors, 
+     cex = 1.5)
+
+# Legend
+legend("topright",
+       legend = unique_groups,
+       col = unique(group_colors),
+       pch = 19)
+# Grid
+grid()
+}
+dev.off()
+```
+
+# PCA plots with covariants
+```{r}
+head(gse22255_pheno)
+library(limma)
+
+## 1) Start from your phenotype table
+pheno <- gse22255_pheno
+
+## 2) Clean/standardize covariates
+# Group (stroke vs control)
+pheno$Group <- factor(pheno$`affected status (disease state):ch1`)
+
+# Gender
+pheno$Gender <- factor(tolower(pheno$`gender:ch1`))
+
+# Age at examination (numeric)
+pheno$AgeExam <- as.numeric(pheno$`age-at-examination:ch1`)
+
+# Age at onset: convert "n/a" to NA, then numeric
+pheno$AgeOnset <- pheno$`age-at-onset:ch1`
+pheno$AgeOnset[pheno$AgeOnset %in% c("n/a", "NA", "", "<NA>")] <- NA
+pheno$AgeOnset <- as.numeric(pheno$AgeOnset)
+
+# Geographical origin
+pheno$GeoOrigin <- factor(pheno$`geographical origin:ch1`)
+
+# Clinical & lifestyle characteristics (often messy text)
+# If these are mostly free text / comma-separated lists, treat as "present vs absent"
+pheno$ClinicalText <- pheno$`clinical characteristics:ch1`
+pheno$ClinicalAny  <- factor(ifelse(is.na(pheno$ClinicalText) | pheno$ClinicalText %in% c("", "<NA>"),
+                                    "NoInfo", "HasInfo"))
+
+pheno$LifestyleText <- pheno$`lifestyle characteristics:ch1`
+pheno$LifestyleAny  <- factor(ifelse(is.na(pheno$LifestyleText) | pheno$LifestyleText %in% c("", "<NA>"),
+                                     "NoInfo", "HasInfo"))
+
+## 3) Make sure sample order matches your expression matrix columns
+# gse22255_normal should be: rows = probes/genes, cols = samples
+stopifnot(all(colnames(gse22255_normal) %in% rownames(pheno)))
+pheno <- pheno[colnames(gse22255_normal), ]
+
+## 4) Build a model matrix for covariates you want to regress out
+# IMPORTANT: removeBatchEffect expects:
+# - x: expression (genes x samples)
+# - design: effects you want to KEEP (here, Group)
+# - covariates: effects you want to REMOVE (age, gender, etc.)
+design_keep <- model.matrix(~ Group, data = pheno)
+
+# If AgeOnset has lots of NA, limma will drop samples with NA.
+# Option A (recommended): impute NA AgeOnset with AgeExam or median.
+pheno$AgeOnset_imp <- pheno$AgeOnset
+pheno$AgeOnset_imp[is.na(pheno$AgeOnset_imp)] <- pheno$AgeExam[is.na(pheno$AgeOnset_imp)]
+# If any still NA, use median
+pheno$AgeOnset_imp[is.na(pheno$AgeOnset_imp)] <- median(pheno$AgeExam, na.rm = TRUE)
+
+## 5) Adjust expression (remove covariate effects, keep Group)
+expr_adj <- removeBatchEffect(
+  gse22255_normal,
+  design = design_keep,
+  covariates = cbind(
+    AgeExam = pheno$AgeExam,
+    AgeOnset = pheno$AgeOnset_imp
+  ),
+  batch = pheno$GeoOrigin,
+  batch2 = pheno$Gender
+)
+
+# Optionally also remove "ClinicalAny" and "LifestyleAny" as batches (categorical)
+# (This is a crude approach; better is explicit modeling—see note below.)
+expr_adj <- removeBatchEffect(
+  expr_adj,
+  design = design_keep,
+  batch = pheno$ClinicalAny,
+  batch2 = pheno$LifestyleAny
+)
+
+## 6) PCA on adjusted matrix
+pca_cov <- prcomp(t(expr_adj), scale. = TRUE)
+pca_var <- round(summary(pca_cov)$importance[2, 1:2] * 100, 1)
+
+## 7) Plot: color by Group (stroke vs control)
+group_label <- pheno$Group
+unique_groups <- levels(group_label)
+
+pdf("GSE22255-Covar PCA Plot.pdf", width = 10, height = 6)
+
+{
+plot(pca_cov$x[,1], pca_cov$x[,2],
+     xlab = paste0("PC1 (", pca_var[1], "%)"),
+     ylab = paste0("PC2 (", pca_var[2], "%)"),
+     main = "PCA Plot of Covariate-adjusted Data in GSE22255",
+     pch = 19, col = group_colors, cex = 1.5)
+
+# Legend
+legend("topright",
+       legend = unique_groups,
+       col = unique(group_colors),
+       pch = 19)
+# Grid
+grid()
+}
+dev.off()
+
+```
+
+# Mapping the gene symbols to probe Id
+```{r}
+library(hgu133plus2.db)
+library(annotate)
+# extracting probe ids from normalized matrix
+probes <- rownames(gse22255_normal)
+
+# map the probes to gene symbols
+gene_symbols <- getSYMBOL(probes, "hgu133plus2.db") 
+
+# creating a clean result data frame
+gse22255_annotated <- data.frame(
+  ProbeID = probes,
+  GeneSymbol = gene_symbols,
+  gse22255_normal,
+  stringsAsFactors = FALSE
+)
+
+# handling the empty mappings
+gse22255_final <- gse22255_annotated[!is.na(gse22255_annotated$GeneSymbol), ]
+head(gse22255_final)
+write.csv(gse22255_final, "gse22255_GSEA" , row.names = FALSE)
+```
+
+# Differential Expression on Covariate-Adjusted Data
+```{r}
+library(limma)
+# define our model matrix
+design <- model.matrix(~ 0 + Group, data = pheno)
+colnames(design) <- make.names(levels(pheno$Group))
+
+# fit the linear model to our adjusted data
+#using expr_adj because it contains covariants
+fit_lm <- lmFit(expr_adj, design)
+
+# define the comparison (stroke vs control)
+contrast.matrix <- makeContrasts(
+  Stroke_vs_Control = IS.patient - control,
+  levels = design
+)
+fit_lm2 <- contrasts.fit(fit_lm, contrast.matrix)
+fit_lm2 <- eBayes(fit_lm2)
+
+# extract results
+stats_table <- topTable(fit_lm2, coef = "Stroke_vs_Control", number = Inf, adjust = "fdr")
+
+# Annotation (gene symbols)
+stats_table$GeneSymbol <- gse22255_final$GeneSymbol[match(rownames(stats_table), gse22255_final$ProbeID)]
+
+# view top signiture genes
+gse22255_signature <- stats_table[stats_table$adj.P.Val < 0.05 & abs(stats_table$logFC) > 0.5, ]
+# Sort by strongest Fold Change
+gse22255_signature <- gse22255_signature[order(-abs(gse22255_signature$logFC)), ]
+head(gse22255_signature)
+```
+
+# DEG signiture volcano plot
+```{r}
+
+# add thresholds
+logFC_threshold <- 0.5   # 2-fold change
+p_threshold <- 0.05      # 5% False Discovery Rate
+
+# create a color mapping column
+stats_table$diffexpressed <- "Not Significant"
+stats_table$diffexpressed[stats_table$logFC > logFC_threshold & stats_table$adj.P.Val < p_threshold] <- "Upregulated"
+stats_table$diffexpressed[stats_table$logFC < -logFC_threshold & stats_table$adj.P.Val < p_threshold] <- "Downregulated"
+
+# --- 3. Base R Plotting ---
+# We use -log10 of the p-value to make the most significant genes appear at the top
+
+pdf("GSE22255-DEG Volcano Plot.pdf", width = 10, height = 6)
+{
+plot(stats_table$logFC, -log10(stats_table$adj.P.Val),
+     col = ifelse(stats_table$diffexpressed == "Upregulated", "#F8766D",
+           ifelse(stats_table$diffexpressed == "Downregulated", "#00BFC4", "gray80")),
+     pch = 20, cex = 0.8,
+     main = "Differential Gene Expression in GSE22255",
+     xlab = "Log2 Fold Change (Stroke vs Control)",
+     ylab = "-Log10 Adjusted P-value")
+
+# --- 4. Add Threshold Lines ---
+abline(h = -log10(p_threshold), col = "black", lty = 2, lwd = 1) # Horizontal significance line
+abline(v = c(-logFC_threshold, logFC_threshold), col = "black", lty = 2, lwd = 1) # Vertical fold-change lines
+
+
+# --- 6. Add Legend ---
+legend("topright", legend = c("Upregulated", "Downregulated", "Not Sig"),
+       col = c("#F8766D", "#00BFC4", "gray80"), pch = 20, bty = "n")
+}
+dev.off()
+
+```
+
+
+```{r}
+library(dplyr)
+
+gse22255_gene <- gse22255_signature %>%
+  filter(!is.na(GeneSymbol), GeneSymbol != "") %>%
+  group_by(GeneSymbol) %>%
+  summarise(
+    logFC = mean(logFC, na.rm = TRUE),
+    adj.P.Val = min(adj.P.Val, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+write.csv(gse22255_gene, "gse22255_gene_table.csv", row.names = FALSE)
+```
+
+
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+GSE16561 - Illumina GPL6880
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+#Downloading the database
+```{r}
+setwd("~/Desktop/030426")
+gse16561 <- getGEO("GSE16561", GSEMatrix = TRUE, destdir = ".") 
+# Load the local matrix file
+gse16561_matrix <- getGEO(filename = "GSE16561_series_matrix.txt" )
+# Extracting expression matrix (40 samples)
+gse16561_expr <- exprs(gse16561_matrix)
+
+pdf("GSE16561-Raw Data Boxplot.pdf", width = 10, height = 6)
+boxplot(gse16561_expr,
+        main = "Raw Expression values (GSE16561)",
+        col = "#00BFC4",
+        las = 2,              # Rotate sample names 90 degrees
+        cex.axis = 0.35,       # Make text smaller to fit all 40
+        ylab = "Log2 Expression",
+        outline = FALSE)
+dev.off()
+
+# The expression is not normalized
+
+```
+
+# Normalization
+```{r}
+gse16561_normal <- as.matrix(gse16561_expr)
+gse16561_normal <- limma::normalizeBetweenArrays(gse16561_normal, method = "quantile")
+
+pdf("GSE16561-Normalized Data Boxplot.pdf", width = 10, height = 6)
+boxplot(gse16561_normal,
+        main = "Quantile-normalized Expression Values (GSE16561)",
+        col = "#00BFC4",
+        las = 2,
+        cex.axis = 0.35,
+        ylab = "Log2 Expression",
+        outline = FALSE)
+dev.off()
+```
+
+# PCA plot without covariants
+```{r}
+library(impute)
+gse16561_pheno <- pData(gse16561_matrix)
+gse16561_group_label <- gse16561_pheno$description
+gse16561_unique_groups <- unique(gse16561_group_label)
+
+# Impute the missing values
+# The function requires a matrix. it uses neighboring genes to guess the NA values.
+gse16561_imputed <- impute.knn(as.matrix(gse16561_normal))$data
+
+# Check for Zero Variance
+# Some genes might be constant; prcomp needs variance to scale
+row_sds <- apply(gse16561_imputed, 1, sd)
+gse16561_final <- gse16561_imputed[row_sds > 0, ]
+
+# Run PCA on the imputed data
+gse16561_pca <- prcomp(t(gse16561_final), scale. = TRUE)
+
+# Plot using your preferred base R style
+pca_variance <- round(summary(gse16561_pca)$importance[2, 1:2] * 100, 1)
+gse16561_unique_groups <- unique(gse16561_group_label)
+group_colors <- c(
+  "control" = adjustcolor("#00BFC4", alpha.f = 0.8),
+  "stroke"  = adjustcolor("#F8766D", alpha.f = 0.8)
+)
+
+pdf("GSE16561-Raw PCA Plot.pdf", width = 10, height = 6)
+
+{
+  plot(gse16561_pca$x[,1], gse16561_pca$x[,2],
+       xlab = paste0("PC1 (", pca_variance[1], "%)"),
+       ylab = paste0("PC2 (", pca_variance[2], "%)"),
+       main = "PCA Plot of Normalized Data in GSE16561",
+       pch = 19, 
+       col = group_colors, 
+       cex = 1.5)
+  
+  legend("topright", 
+         legend = gse16561_unique_groups, 
+         col = unique(group_colors), 
+         pch = 19)
+  grid()
+}
+dev.off()
+```
+
+# PCA plot with covariants
+```{r}
+library(limma)
+
+## 1) Start from your phenotype table
+pheno <- gse16561_pheno
+
+## 2) Clean/standardize covariates for GPL6883
+# Group (stroke vs control) - based on your 'description' column
+pheno$Group <- factor(pheno$description)
+
+# Gender: Convert "Male"/"Female" to factor
+pheno$Gender <- factor(tolower(pheno$`gender:ch1`))
+
+# Age at examination (numeric)
+pheno$AgeExam <- as.numeric(pheno$`age:ch1`)
+
+# Race (Categorical Batch)
+pheno$Race <- factor(pheno$`race:ch1`)
+
+## 3) Make sure sample order matches your expression matrix columns
+# Using gse16561_normal (ensure NAs were handled/imputed first)
+stopifnot(all(colnames(gse16561_normal) %in% rownames(pheno)))
+pheno <- pheno[colnames(gse16561_normal), ]
+
+## 4) Build a model matrix for Group (what we want to KEEP)
+design_keep <- model.matrix(~ Group, data = pheno)
+
+## 5) Adjust expression
+# We remove Age as a continuous covariate, and Gender/Race as batches
+# This 'expr_adj' is what you will use for your final signature analysis
+expr_adj <- removeBatchEffect(
+  gse16561_final,
+  design = design_keep,
+  covariates = pheno$AgeExam,
+  batch = pheno$Gender
+)
+
+## 6) PCA on adjusted matrix
+# Transpose so samples are rows
+pca_cov <- prcomp(t(expr_adj), scale. = TRUE)
+pca_var <- round(summary(pca_cov)$importance[2, 1:2] * 100, 1)
+
+## 7) Plot: color by Group (Stroke vs Control)
+group_label <- pheno$Group
+group_colors <- c(
+  "control" = adjustcolor("#00BFC4", alpha.f = 0.8),
+  "stroke"  = adjustcolor("#F8766D", alpha.f = 0.8)
+)
+unique_groups <- levels(group_label)
+
+pdf("GSE16561-Covar PCA Plot.pdf", width = 10, height = 6)
+{
+  plot(pca_cov$x[,1], pca_cov$x[,2],
+       xlab = paste0("PC1 (", pca_var[1], "%)"),
+       ylab = paste0("PC2 (", pca_var[2], "%)"),
+       main = "PCA Plot of Covariante-adjusted Data in GSE16561",
+       pch = 19, 
+       col = group_colors, 
+       cex = 1.5)
+  
+  legend("topright",
+         legend = unique_groups,
+         col = unique(group_colors),
+         pch = 19)
+  
+  grid()
+}
+dev.off()
+```
+
+# Mapping the gene symbols to probe id
+```{r}
+library(illuminaHumanv3.db)
+probes <- rownames(gse16561_normal)
+gene_symbols <- getSYMBOL(probes,"illuminaHumanv3.db")
+gse16561_annotated <- data.frame(
+  ProbeID = probes,
+  GeneSymbol = gene_symbols,
+  gse16561_normal,
+  stringsAsFactors = FALSE
+)
+gse16561_final <- gse16561_annotated[!is.na(gse16561_annotated$GeneSymbol), ]
+head(gse16561_final)
+write.csv(gse16561_final, "gse16561_GSEA", row.names = FALSE)
+```
+
+# Differential Expression on Covariate-Adjusted Data
+```{r}
+library(limma)
+# define our model matrix
+design <- model.matrix(~ 0 + Group, data = pheno)
+colnames(design) <- make.names(levels(pheno$Group))
+
+# fit the linear model to our adjusted data
+#using expr_adj because it contains covariants
+fit_lm <- lmFit(expr_adj, design)
+
+# define the comparison (stroke vs control)
+contrast.matrix <- makeContrasts(
+  Stroke_vs_Control = Stroke - Control,
+  levels = design
+)
+fit_lm2 <- contrasts.fit(fit_lm, contrast.matrix)
+fit_lm2 <- eBayes(fit_lm2)
+
+# extract results
+stats_table <- topTable(fit_lm2, coef = "Stroke_vs_Control", number = Inf, adjust = "fdr")
+
+# Annotation (gene symbols)
+stats_table$GeneSymbol <- gse16561_final$GeneSymbol[match(rownames(stats_table), gse16561_final$ProbeID)]
+
+# view top signiture genes
+gse16561_signature <- stats_table[stats_table$adj.P.Val < 0.05 & abs(stats_table$logFC) > 0.5, ]
+# Sort by strongest Fold Change
+gse16561_signature <- gse16561_signature[order(-abs(gse16561_signature$logFC)), ]
+head(gse16561_signature)
+```
+
+# DEG signiture volcano plot
+```{r}
+# add thresholds
+logFC_threshold <- 0.5   
+p_threshold <- 0.05      
+
+# create a color mapping column
+stats_table$diffexpressed <- "Not Significant"
+stats_table$diffexpressed[stats_table$logFC > logFC_threshold & stats_table$adj.P.Val < p_threshold] <- "Upregulated"
+stats_table$diffexpressed[stats_table$logFC < -logFC_threshold & stats_table$adj.P.Val < p_threshold] <- "Downregulated"
+
+# --- 3. Base R Plotting ---
+# We use -log10 of the p-value to make the most significant genes appear at the top
+pdf("GSE16561-DEG Volcano Plot.pdf", width = 10, height = 6)
+{
+plot(stats_table$logFC, -log10(stats_table$adj.P.Val),
+     col = ifelse(stats_table$diffexpressed == "Upregulated", "#F8766D",
+           ifelse(stats_table$diffexpressed == "Downregulated", "#00BFC4", "gray80")),
+     pch = 20, cex = 0.8,
+     main = "Differential Gene Expression in GSE16561",
+     xlab = "Log2 Fold Change (Stroke vs Control)",
+     ylab = "-Log10 Adjusted P-value")
+
+# --- 4. Add Threshold Lines ---
+abline(h = -log10(p_threshold), col = "black", lty = 2, lwd = 1) # Horizontal significance line
+abline(v = c(-logFC_threshold, logFC_threshold), col = "black", lty = 2, lwd = 1) # Vertical fold-change lines
+
+
+# --- 6. Add Legend ---
+legend("topright", legend = c("Upregulated", "Downregulated", "Not Sig"),
+       col = c("#F8766D", "#00BFC4", "gray80"), pch = 20, bty = "n")
+}
+dev.off()
+```
+
+
+```{r}
+gse16561_gene <- gse16561_signature %>%
+  filter(!is.na(GeneSymbol), GeneSymbol != "") %>%
+  group_by(GeneSymbol) %>%
+  summarise(
+    logFC = mean(logFC, na.rm = TRUE),
+    adj.P.Val = min(adj.P.Val, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+write.csv(gse16561_gene, "gse16561_gene_table.csv", row.names = FALSE)
+```
+
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+GSE58294 - Affymetrix GPL570
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+# Downloading the database
+```{r}
+setwd("~/Desktop/030426")
+gse58294 <- getGEO("GSE58294", GSEMatrix = TRUE, destdir = ".")
+# Load the local matrix file
+gse58294_matrix <- getGEO(filename = "GSE58294_series_matrix.txt" )
+# Extracting expression matrix (40 samples)
+gse58294_expr <- exprs(gse58294_matrix)
+
+pdf("GSE58294-Raw Data Boxplot Plot.pdf", width = 10, height = 6)
+boxplot(gse58294_expr,
+        main = "Raw Expression values (GSE58294)",
+        col = "#00BFC4",
+        las = 2,              # Rotate sample names 90 degrees
+        cex.axis = 0.7,       # Make text smaller to fit all 40
+        ylab = "Log2 Expression",
+        outline = FALSE)
+dev.off()
+```
+
+# Normalization of the raw data
+```{r}
+gse58294_normal <- limma::normalizeBetweenArrays(as.matrix(gse58294_expr), method = "quantile")
+
+# keep dimnames
+rownames(gse58294_normal) <- rownames(gse58294_expr)
+colnames(gse58294_normal) <- colnames(gse58294_expr)
+
+pdf("GSE58294-Normalized Data Boxplot Plot.pdf", width = 10, height = 6)
+boxplot(gse58294_normal,
+        main = "Quantile-normalized Expression Values (GSE58294)",
+        col = "#00BFC4",
+        las = 2,
+        cex.axis = 0.7,
+        ylab = "Log2 Expression",
+        outline = FALSE)
+dev.off()
+
+```
+
+# Creating a PCA plot (without covariants)
+```{r}
+# extracting the phenotypes (stroke vs control)
+gse58294_matrix <- gse58294[[1]]
+gse58294_pheno <- pData(gse58294_matrix)
+group_label <- gse58294_pheno$`group:ch1`
+
+# performing PCA
+# original data => columns = variables & rownames = sampels but we have to transpose them
+gse58294_pca <- prcomp(t(gse58294_normal), scale. = TRUE)
+# calculating the variance
+pca_variance <- round(summary(gse58294_pca)$importance[2, 1:2] * 100, 1)
+
+# creating the PCA plot
+unique_groups <- unique(group_label)
+group_colors <- c(
+  "control" = adjustcolor("#00BFC4", alpha.f = 0.8),
+  "stroke"  = adjustcolor("#F8766D", alpha.f = 0.8)
+)
+
+  # Plot
+pdf("GSE58294-Raw PCA Plot.pdf", width = 10, height = 6)
+{
+plot(gse58294_pca$x[,1], gse58294_pca$x[,2],
+     xlab = paste0("PC1 (", pca_variance[1], "%)"),
+     ylab = paste0("PC2 (", pca_variance[2], "%)"),
+     main = "PCA Plot of Normalized Data in GSE58294",
+     pch = 19, 
+     col = group_colors, 
+     cex = 1.5)
+
+# Legend
+legend("topright",
+       legend = unique_groups,
+       col = unique(group_colors),
+       pch = 19)
+# Grid
+grid()
+}
+dev.off()
+
+```
+
+# PCA plots with covariants
+```{r}
+library(limma)
+library(stringr)
+
+# 1. Unified Grouping: Everything not Control is "Stroke"
+# We use grepl to catch "Control" and label everything else as "Stroke"
+pheno$Group <- ifelse(grepl("Control", pheno$`group:ch1`, ignore.case = TRUE), 
+                      "Control", "Stroke")
+pheno$Group <- factor(pheno$Group)
+
+# 2. Convert Time Covariate to Numeric
+# We handle the specific metadata column name from GSE58294
+pheno$TimeAfterStroke <- as.numeric(as.character(pheno$`time after stroke (h):ch1`))
+
+# Important: Controls don't have a 'time after stroke'. 
+# We set them to 0 so the math doesn't fail due to NA values.
+pheno$TimeAfterStroke[is.na(pheno$TimeAfterStroke)] <- 0
+
+# 3. Sync Expression and Phenotype data
+exp_matrix <- exprs(gse58294[[1]]) 
+common_samples <- intersect(colnames(exp_matrix), rownames(pheno))
+exp_filtered <- exp_matrix[, common_samples]
+pheno_filtered <- pheno[common_samples, ]
+
+# 4. Remove the Covariate Effect
+# 'design' protects the difference between Control and Stroke
+# 'covariates' removes the internal variance caused by the timing (3h, 24h, etc.)
+design <- model.matrix(~Group, data=pheno_filtered)
+exp_adjusted <- removeBatchEffect(exp_filtered, 
+                                  covariates = pheno_filtered$TimeAfterStroke, 
+                                  design = design)
+
+# 5. PCA on Adjusted Data
+pca_res <- prcomp(t(exp_adjusted), scale. = TRUE)
+pca_var <- round(100 * (pca_res$sdev^2 / sum(pca_res$sdev^2)), 1)
+
+# 6. Visualization Setup
+group_colors <- c("Control" = "#00BFC4", "Stroke" = "#F8766D")
+sample_colors <- group_colors[as.character(pheno_filtered$Group)]
+
+# 7. Plotting
+pdf("GSE58294-Covar PCA Plot.pdf", width = 10, height = 6)
+{
+  plot(pca_res$x[,1], pca_res$x[,2],
+       xlab = paste0("PC1 (", pca_var[1], "%)"),
+       ylab = paste0("PC2 (", pca_var[2], "%)"),
+       main = "PCA Plot of Covariant- adjusted in GSE58294",
+       pch = 19, col = adjustcolor(sample_colors, alpha.f = 0.7), cex = 1.5)
+  
+  legend("topright", legend = names(group_colors), 
+         col = group_colors, pch = 19)
+  grid()
+}
+dev.off()
+
+```
+
+
+# Mapping the gene symbols to probe id
+```{r}
+library(hgu133plus2.db)
+library(annotate)
+# extracting probe ids from normalized matrix
+probes <- rownames(gse58294_normal)
+
+# map the probes to gene symbols
+gene_symbols <- getSYMBOL(probes, "hgu133plus2.db") 
+
+# creating a clean result data frame
+gse58294_annotated <- data.frame(
+  ProbeID = probes,
+  GeneSymbol = gene_symbols,
+  gse58294_normal,
+  stringsAsFactors = FALSE
+)
+
+# handling the empty mappings
+gse58294_final <- gse58294_annotated[!is.na(gse58294_annotated$GeneSymbol), ]
+head(gse58294_final)
+write.csv(gse58294_final, "gse58294_GSEA" , row.names = FALSE)
+```
+
+# Differential Expression on Covariate-Adjusted Data
+```{r}
+library(limma)
+
+# Use the SAME object that created gse58294_normal
+pheno <- pData(gse58294_matrix)
+
+# Clean group labels
+pheno$Group <- ifelse(grepl("Control", pheno$`group:ch1`, ignore.case = TRUE),
+                      "Control", "Stroke")
+pheno$Group <- factor(pheno$Group, levels = c("Control", "Stroke"))
+
+# Make pheno rownames match expression sample names
+rownames(pheno) <- colnames(gse58294_normal)
+
+# If expr_adj is your covariate-adjusted matrix, align pheno to that
+# Otherwise use gse58294_normal directly
+expr_adj <- gse58294_normal
+
+# Final alignment
+pheno <- pheno[colnames(expr_adj), , drop = FALSE]
+
+# Sanity checks
+stopifnot(ncol(expr_adj) == nrow(pheno))
+print(table(pheno$Group))
+
+# Design matrix
+design <- model.matrix(~ 0 + Group, data = pheno)
+colnames(design) <- c("Control", "Stroke")
+
+# Fit limma model
+fit_lm <- lmFit(expr_adj, design)
+
+# Contrast
+contrast.matrix <- makeContrasts(
+  Stroke_vs_Control = Stroke - Control,
+  levels = design
+)
+
+fit_lm2 <- contrasts.fit(fit_lm, contrast.matrix)
+fit_lm2 <- eBayes(fit_lm2)
+
+# Results
+stats_table <- topTable(fit_lm2,
+                        coef = "Stroke_vs_Control",
+                        number = Inf,
+                        adjust = "fdr")
+
+# Annotate
+stats_table$GeneSymbol <- gse58294_final$GeneSymbol[
+  match(rownames(stats_table), gse58294_final$ProbeID)
+]
+
+# Significant genes
+gse58294_signature <- stats_table[
+  stats_table$adj.P.Val < 0.05 & abs(stats_table$logFC) > 0.5,
+]
+
+gse58294_signature <- gse58294_signature[
+  order(-abs(gse58294_signature$logFC)),
+]
+
+head(gse58294_signature)
+```
+
+# DEG signiture volcano plot
+```{r}
+# add thresholds
+logFC_threshold <- 0.5   # 2-fold change
+p_threshold <- 0.05      # 5% False Discovery Rate
+
+# create a color mapping column
+stats_table$diffexpressed <- "Not Significant"
+stats_table$diffexpressed[stats_table$logFC > logFC_threshold & stats_table$adj.P.Val < p_threshold] <- "Upregulated"
+stats_table$diffexpressed[stats_table$logFC < -logFC_threshold & stats_table$adj.P.Val < p_threshold] <- "Downregulated"
+
+# --- 3. Base R Plotting ---
+# We use -log10 of the p-value to make the most significant genes appear at the top
+pdf("GSE58294-DEG Volcano Plot.pdf", width = 10, height = 6)
+{
+plot(stats_table$logFC, -log10(stats_table$adj.P.Val),
+     col = ifelse(stats_table$diffexpressed == "Upregulated", "#F8766D",
+           ifelse(stats_table$diffexpressed == "Downregulated", "#00BFC4", "gray80")),
+     pch = 20, cex = 0.8,
+     main = "Differential Gene Expression in GSE58294",
+     xlab = "Log2 Fold Change (Stroke vs Control)",
+     ylab = "-Log10 Adjusted P-value")
+
+# --- 4. Add Threshold Lines ---
+abline(h = -log10(p_threshold), col = "black", lty = 2, lwd = 1) # Horizontal significance line
+abline(v = c(-logFC_threshold, logFC_threshold), col = "black", lty = 2, lwd = 1) # Vertical fold-change lines
+
+
+# --- 6. Add Legend ---
+legend("topright", legend = c("Upregulated", "Downregulated", "Not Sig"),
+       col = c("#F8766D", "#00BFC4", "gray80"), pch = 20, bty = "n")
+}
+dev.off()
+```
+
+```{r}
+
+gse58294_gene <- gse58294_signature %>%
+  filter(!is.na(GeneSymbol), GeneSymbol != "") %>%
+  group_by(GeneSymbol) %>%
+  summarise(
+    logFC = mean(logFC, na.rm = TRUE),
+    adj.P.Val = min(adj.P.Val, na.rm = TRUE),
+    .groups = "drop"
+  )
+
+write.csv(gse58294_gene, "gse58294_gene_table.csv", row.names = FALSE)
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------
+Bar Plot of the DEG counts:
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------
+
+```{r}
+library(ggplot2)
+library(tidyr)
+library(dplyr)
+
+gse22255_sig <- read.csv("gse22255_gene_table.csv")
+gse16561_sig <- read.csv("gse16561_gene_table.csv")
+gse58294_sig <- read.csv("gse58294_gene_table.csv")
+
+# Create a function to count Up and Down regulated genes
+count_degs <- function(df, label) {
+  data.frame(
+    Dataset = label,
+    Upregulated = sum(df$logFC > 0, na.rm = TRUE),
+    Downregulated = sum(df$logFC < 0, na.rm = TRUE)
+  )
+}
+
+# Combine the counts into one table
+DEG_counts <- bind_rows(
+  count_degs(gse22255_sig, "GSE22255"),
+  count_degs(gse16561_sig, "GSE16561"),
+  count_degs(gse58294_sig, "GSE58294")
+)
+
+# Reshape for plotting
+DEG_long <- DEG_counts %>%
+  pivot_longer(cols = c(Upregulated, Downregulated), 
+               names_to = "Direction", 
+               values_to = "Count")
+
+# 6. Generate the Plot
+pdf("DEG Summary - Barplot.pdf", width = 10, height = 6)
+{
+ggplot(DEG_long, aes(x = Dataset, y = Count, fill = Direction)) +
+  geom_bar(stat = "identity", position = position_dodge(width = 0.8), width = 0.7) +
+  geom_text(aes(label = Count), 
+            position = position_dodge(width = 0.8), 
+            vjust = -0.5, 
+            size = 4, 
+            fontface = "bold") +
+  scale_fill_manual(values = c("Upregulated" = "#F8766D", "Downregulated" = "#00BFC4")) +
+  # Add explicit Axis Labels here
+  labs(title = "Summary of DEGs Amongst the Databases",
+       subtitle = "Analysis of GSE22255, GSE16561, and GSE58294",
+       x = "GEO Dataset", 
+       y = "Number of Differentially Expressed Genes") +
+  theme_minimal() +
+  theme(
+    # This line centers the title and subtitle
+    plot.title = element_text(hjust = 0.5, face = "bold", size = 14),
+    plot.subtitle = element_text(hjust = 0.5, size = 11),
+    # Styling the axis titles
+    axis.title.x = element_text(face = "bold", size = 12, margin = margin(t = 10)),
+    axis.title.y = element_text(face = "bold", size = 12, margin = margin(r = 10)),
+    legend.title = element_blank()
+  ) +
+  scale_y_continuous(expand = expansion(mult = c(0, 0.15)))
+}
+dev.off()
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Overlap Analysis of the 3 Datasets
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+```{r}
+gse22255_sig <- read.csv("gse22255_gene_table.csv")
+gse16561_sig <- read.csv("gse16561_gene_table.csv")
+gse58294_sig <- read.csv("gse58294_gene_table.csv")
+
+# Install once if needed
+# install.packages("VennDiagram")
+
+library(VennDiagram)
+library(grid)
+
+# Clean gene lists
+genes1 <- unique(na.omit(gse22255_sig$GeneSymbol[gse22255_sig$GeneSymbol != ""]))
+genes2 <- unique(na.omit(gse16561_sig$GeneSymbol[gse16561_sig$GeneSymbol != ""]))
+genes3 <- unique(na.omit(gse58294_sig$GeneSymbol[gse58294_sig$GeneSymbol != ""]))
+
+# Start a fresh grid page
+pdf("Shared DEGs.pdf", width = 10, height = 6)
+{
+grid.newpage()
+
+venn.plot <- venn.diagram(
+  x = list(
+    GSE22255 = genes1,
+    GSE16561 = genes2,
+    GSE58294 = genes3
+  ),
+  filename = NULL,                 # show in plot window only
+  scaled = FALSE,                  # keep circles equal / not stretched
+  euler.d = FALSE,                 # force classic 3-circle Venn
+  disable.logging = TRUE,          # Have to make sure this is off, the package automatically creates .log files
+  fill = c("#00BFC4", "#00BFC4", "#00BFC4"),
+  alpha = c(0.2, 0.2, 0.2),
+  col = "black",
+  lwd = 2,
+  fontfamily = "sans",
+  # Category labels
+  category.names = c("GSE22255", "GSE16561", "GSE58294"),
+  cat.cex = 1.2,
+  cat.col = c("black", "black", "black"),
+  cat.fontfamily = "sans",
+  cat.dist = c(0.08, 0.08, 0.08),
+  # Margins
+  margin = 0.08,
+  main = "Overlap of Differentially Expressed Genes",
+  main.cex = 1.4,
+  main.fontfamily = "sans"
+)
+
+grid.draw(venn.plot)
+}
+dev.off()
+
+# Save the list to a CSV file
+common_genes <- Reduce(intersect, list(genes1, genes2, genes3))
+write.csv(common_genes, "overlapping_DEGs.csv", row.names = FALSE)
+
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Heatmap of shared DEGs
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+```{r}
+# 1. Install/Load necessary libraries
+if (!require("BiocManager", quietly = TRUE)) install.packages("BiocManager")
+BiocManager::install("ComplexHeatmap")
+library(ComplexHeatmap)
+library(dplyr)
+library(tidyr)
+library(circlize)
+
+# 2. Load and Prepare Data
+# We assume your CSVs have a "GeneSymbol" column and a "logFC" (or similar) column
+gse22255_sig <- read.csv("gse22255_gene_table.csv")
+gse16561_sig <- read.csv("gse16561_gene_table.csv")
+gse58294_sig <- read.csv("gse58294_gene_table.csv")
+
+# Function to clean and extract Direction (+1 for Up, -1 for Down)
+get_direction <- function(df, name) {
+  df %>%
+    filter(GeneSymbol != "" & !is.na(GeneSymbol)) %>%
+    group_by(GeneSymbol) %>%
+    summarise(Direction = ifelse(logFC > 0, 1, -1)) %>% # Using logFC to determine Up/Down
+    rename(!!name := Direction)
+}
+
+# 3. Merge Datasets
+d1 <- get_direction(gse22255_sig, "GSE22255")
+d2 <- get_direction(gse16561_sig, "GSE16561")
+d3 <- get_direction(gse58294_sig, "GSE58294")
+
+# Full join to keep all genes
+master_df <- d1 %>%
+  full_join(d2, by = "GeneSymbol") %>%
+  full_join(d3, by = "GeneSymbol")
+
+# Fill NAs with 0 (genes not found in that specific database)
+master_df[is.na(master_df)] <- 0
+
+# 4. Filter for genes in 2 or more databases (Overlap)
+# We sum the absolute values to count presence regardless of direction
+master_df$overlap_count <- rowSums(master_df[, 2:4] != 0)
+# Filter for genes present in ALL 3 databases
+shared_genes_df <- master_df %>% filter(overlap_count == 3)
+# 1. Sort the data frame alphabetically by GeneSymbol
+shared_genes_df <- shared_genes_df %>% arrange(GeneSymbol)
+# Prepare matrix for heatmap
+mat <- as.matrix(shared_genes_df[, 2:4])
+rownames(mat) <- shared_genes_df$GeneSymbol
+
+# 5. Create Heatmap
+col_discrete = c("-1" = "#00BFC4", "1" = "#F8766D")
+
+pdf("Shared DEGs-Expression.pdf", width = 10, height = 6)
+Heatmap(mat, 
+        name = "Expression",
+        col = col_discrete, # Use the discrete mapping here
+        
+        # 1. Horizontal X-axis labels
+        column_names_rot = 0, 
+        column_names_centered = TRUE,
+        
+        # 2. Gene symbols on the left hand side
+        row_names_side = "left",
+        
+        # 3. Discrete Legend Styling
+        heatmap_legend_param = list(
+          title = "Direction",
+          at = c("-1", "1"), 
+          labels = c("Downregulated", "Upregulated"),
+          border = "black"
+        ),
+        
+        # Aesthetics
+        rect_gp = gpar(col = "gray", lwd = 1), 
+        cluster_columns = TRUE,                 
+        cluster_rows = FALSE,
+        row_names_gp = gpar(fontsize = 8),       
+        column_title = "DEGs Shared Between 3 Databases"
+)
+dev.off()
+```
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Pathway Enrichment of the 3 databases
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+```{r}
+library(readr)
+library(dplyr)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+library(ggplot2)
+library(stringr)
+
+deg1 <- read_csv("gse22255_gene_table.csv", show_col_types = FALSE)
+deg2 <- read_csv("gse16561_gene_table.csv", show_col_types = FALSE)
+deg3 <- read_csv("gse58294_gene_table.csv", show_col_types = FALSE)
+
+get_entrez <- function(df) {
+  genes <- df %>%
+    filter(!is.na(GeneSymbol), GeneSymbol != "") %>%
+    distinct(GeneSymbol) %>%
+    pull(GeneSymbol)
+
+  bitr(genes, fromType = "SYMBOL", toType = "ENTREZID", OrgDb = org.Hs.eg.db)$ENTREZID %>%
+    unique()
+}
+
+g1 <- get_entrez(deg1)
+g2 <- get_entrez(deg2)
+g3 <- get_entrez(deg3)
+
+go1 <- enrichGO(gene = g1, OrgDb = org.Hs.eg.db, keyType = "ENTREZID",
+                ont = "BP", pAdjustMethod = "BH", pvalueCutoff = 0.05, readable = TRUE)
+
+go2 <- enrichGO(gene = g2, OrgDb = org.Hs.eg.db, keyType = "ENTREZID",
+                ont = "BP", pAdjustMethod = "BH", pvalueCutoff = 0.05, readable = TRUE)
+
+go3 <- enrichGO(gene = g3, OrgDb = org.Hs.eg.db, keyType = "ENTREZID",
+                ont = "BP", pAdjustMethod = "BH", pvalueCutoff = 0.05, readable = TRUE)
+
+kegg1 <- enrichKEGG(gene = g1, organism = "hsa", pAdjustMethod = "BH", pvalueCutoff = 0.05)
+kegg2 <- enrichKEGG(gene = g2, organism = "hsa", pAdjustMethod = "BH", pvalueCutoff = 0.05)
+kegg3 <- enrichKEGG(gene = g3, organism = "hsa", pAdjustMethod = "BH", pvalueCutoff = 0.05)
+
+as.data.frame(go1)
+as.data.frame(go2)
+as.data.frame(go3)
+
+as.data.frame(kegg1)
+as.data.frame(kegg2)
+as.data.frame(kegg3)
+
+# Export to CSV so you can open them in Excel
+write.csv(go1, "GSE22255_GO_Pathways.csv", row.names = FALSE)
+write.csv(kegg1, "GSE22255_KEGG_Pathways.csv", row.names = FALSE)
+write.csv(go2, "GSE16561_GO_Pathways.csv", row.names = FALSE)
+write.csv(kegg2, "GSE16561_KEGG_Pathways.csv", row.names = FALSE)
+write.csv(go3, "GSE58294_GO_Pathways.csv", row.names = FALSE)
+write.csv(kegg3, "GSE58294_KEGG_Pathways.csv", row.names = FALSE)
+```
+
+```{r}
+#--- GO pathway analysis visualization
+
+# Define your color palette here for easy adjustments
+# Most significant (low p-value) -> Least significant (high p-value)
+
+#--- GO pathway analysis visualization
+# ---- GO DOTPLOTS ----
+
+pdf("GSE22255-GO-Dotplot.pdf", width = 10, height = 6)
+print(
+  dotplot(go1, showCategory = 10) +
+    scale_fill_gradient(low = "#00BFC4", high = "#F8766D") +
+    ggtitle("GSE22255 GO Pathway Analysis") +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+)
+dev.off()
+
+pdf("GSE16561-GO-Dotplot.pdf", width = 10, height = 6)
+print(
+  dotplot(go2, showCategory = 10) +
+    scale_fill_gradient(low = "#00BFC4", high = "#F8766D") +
+    ggtitle("GSE16561 GO Pathway Analysis") +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+)
+dev.off()
+
+pdf("GSE58294-GO-Dotplot.pdf", width = 10, height = 6)
+print(
+  dotplot(go3, showCategory = 10) +
+    scale_fill_gradient(low = "#00BFC4", high = "#F8766D") +
+    ggtitle("GSE58294 GO Pathway Analysis") +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+)
+dev.off()
+
+
+# ---- GO BARPLOTS ----
+
+pdf("GSE22255-GO-Barplot.pdf", width = 10, height = 6)
+print(
+  barplot(go1, showCategory = 10) +
+    scale_fill_gradient(low = "#00BFC4", high = "#F8766D") +
+    ggtitle("GSE22255 GO Pathway Analysis") +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+)
+dev.off()
+
+pdf("GSE16561-GO-Barplot.pdf", width = 10, height = 6)
+print(
+  barplot(go2, showCategory = 10) +
+    scale_fill_gradient(low = "#00BFC4", high = "#F8766D") +
+    ggtitle("GSE16561 GO Pathway Analysis") +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+)
+dev.off()
+
+pdf("GSE58294-GO-Barplot.pdf", width = 10, height = 6)
+print(
+  barplot(go3, showCategory = 10) +
+    scale_fill_gradient(low = "#00BFC4", high = "#F8766D") +
+    ggtitle("GSE58294 GO Pathway Analysis") +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+)
+dev.off()
+
+
+#--- KEGG pathway analysis visualization
+
+pdf("GSE22255-KEGG-Dotplot.pdf", width = 10, height = 6)
+print(
+  dotplot(kegg1, showCategory = 10) +
+    scale_fill_gradient(low = "#00BFC4", high = "#F8766D") +
+    ggtitle("GSE22255 KEGG Pathway Analysis") +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+)
+dev.off()
+
+pdf("GSE16561-KEGG-Dotplot.pdf", width = 10, height = 6)
+print(
+  dotplot(kegg2, showCategory = 10) +
+    scale_fill_gradient(low = "#00BFC4", high = "#F8766D") +
+    ggtitle("GSE16561 KEGG Pathway Analysis") +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+)
+dev.off()
+
+pdf("GSE58294-KEGG-Dotplot.pdf", width = 10, height = 6)
+print(
+  dotplot(kegg3, showCategory = 10) +
+    scale_fill_gradient(low = "#00BFC4", high = "#F8766D") +
+    ggtitle("GSE58294 KEGG Pathway Analysis") +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+)
+dev.off()
+
+# ---- KEGG BARPLOTS ----
+
+pdf("GSE22255-KEGG-Barplot.pdf", width = 10, height = 6)
+print(
+  barplot(kegg1, showCategory = 10) +
+    scale_fill_gradient(low = "#00BFC4", high = "#F8766D") +
+    ggtitle("GSE22255 KEGG Pathway Analysis") +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+)
+dev.off()
+
+pdf("GSE16561-KEGG-Barplot.pdf", width = 10, height = 6)
+print(
+  barplot(kegg2, showCategory = 10) +
+    scale_fill_gradient(low = "#00BFC4", high = "#F8766D") +
+    ggtitle("GSE16561 KEGG Pathway Analysis") +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+)
+dev.off()
+
+pdf("GSE58294-KEGG-Barplot.pdf", width = 10, height = 6)
+print(
+  barplot(kegg3, showCategory = 10) +
+    scale_fill_gradient(low = "#00BFC4", high = "#F8766D") +
+    ggtitle("GSE58294 KEGG Pathway Analysis") +
+    theme(plot.title = element_text(hjust = 0.5, face = "bold"))
+)
+dev.off()
+
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Pathway Enrichment and Comparison Among the 3 databases (continue in the string of the previos chunk :P)
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+```{r}
+library(ComplexHeatmap)
+library(dplyr)
+library(tidyr)
+library(circlize)
+library(stringr)
+library(grid)
+library(clusterProfiler)
+library(org.Hs.eg.db)
+
+# 1. Use the go_comparison object created from compareCluster
+# Convert to a data frame for manipulation
+g1_clean <- unique(na.omit(g1))
+g2_clean <- unique(na.omit(g2))
+g3_clean <- unique(na.omit(g3))
+
+# Make sure they are character vectors
+g1_clean <- as.character(g1_clean)
+g2_clean <- as.character(g2_clean)
+g3_clean <- as.character(g3_clean)
+
+# Named list for compareCluster
+gene_list <- list(
+  GSE22255 = g1_clean,
+  GSE16561 = g2_clean,
+  GSE58294 = g3_clean
+)
+
+gene_list_nonempty <- gene_list[sapply(gene_list, length) > 0]
+
+go_comparison <- compareCluster(
+  geneClusters   = gene_list_nonempty,
+  fun            = "enrichGO",
+  OrgDb          = org.Hs.eg.db,
+  ont            = "BP",
+  pAdjustMethod  = "BH",
+  pvalueCutoff   = 0.05,
+  readable       = TRUE
+)
+
+go_comp_df <- as.data.frame(go_comparison)
+
+# 2. Select the top N terms to keep the heatmap readable
+# We'll take the top 10 terms from each dataset to ensure representation
+top_terms <- go_comp_df %>%
+  group_by(Cluster) %>%
+  slice_min(order_by = p.adjust, n = 10, with_ties = FALSE) %>%
+  ungroup() %>%
+  pull(Description) %>%
+  unique()
+
+# 3. Prepare the matrix: Rows = Description, Columns = Cluster (Dataset)
+# We calculate -log10(p.adjust)
+heatmap_data <- go_comp_df %>%
+  filter(Description %in% top_terms) %>%
+  select(Cluster, Description, p.adjust) %>%
+  mutate(negLogP = -log10(p.adjust)) %>%
+  select(-p.adjust) %>%
+  pivot_wider(names_from = Cluster, values_from = negLogP)
+
+all_clusters <- c("GSE22255", "GSE16561", "GSE58294")
+for (cl in all_clusters) {
+  if (!(cl %in% colnames(heatmap_data))) {
+    heatmap_data[[cl]] <- 0
+  }
+}
+
+# Reorder columns exactly how you want
+heatmap_data <- heatmap_data %>%
+  select(Description, all_of(all_clusters))
+
+# 4. Handle missing values (pathways not significant in a dataset)
+# Fill with 0 (or NA if you prefer a different color for non-significance)
+heatmap_mat <- as.matrix(heatmap_data[, -1])
+rownames(heatmap_mat) <- heatmap_data$Description
+heatmap_mat[is.na(heatmap_mat)] <- 0
+
+# 5. Define color palette (White to Red/Orange)
+col_fun = colorRamp2(c(0, 1.3, 5,max(heatmap_mat)), 
+                       c(c("grey90", "#B2EBF2", "#00BFC4", "#008B8F")))      # Note: 1.3 corresponds to p = 0.05
+# 6. Generate Heatmap
+pdf("GO Pathway Comparison Between Datasets.pdf", width = 10, height = 6)
+{
+rownames(heatmap_mat) <- str_wrap(rownames(heatmap_mat), width = 35)
+  ht <- Heatmap(
+  heatmap_mat,
+  name = "-log10(p.adjust)",
+  col = col_fun,
+  column_title = "Enriched GO Pathway Comparison",
+  row_names_side = "right",
+  cluster_rows = TRUE,
+  cluster_columns = FALSE,
+  show_row_dend = FALSE,
+  rect_gp = gpar(col = "gray70", lwd = 1),
+  row_names_gp = gpar(fontsize = 8),
+  column_names_rot = 0,
+  column_names_gp = gpar(fontsize = 10, fontface = "bold"),
+  heatmap_legend_param = list(
+    title_gp = gpar(fontsize = 10, fontface = "bold")
+  )
+)
+
+draw(ht, heatmap_legend_side = "left")
+} 
+dev.off()
+```
+
+```{r}
+#--- KEGG pathway analysis comparison visualization
+# 1. Run compareCluster for KEGG
+# Assuming 'gene_list' contains your Entrez IDs for the 3 datasets
+kegg_comparison <- compareCluster(geneClusters = gene_list, 
+                                   fun = "enrichKEGG", 
+                                   organism = "hsa", 
+                                   pvalueCutoff = 0.05)
+
+kegg_comp_df <- as.data.frame(kegg_comparison)
+
+# 2. Select the top N terms to keep the heatmap readable
+# This now takes the top 10 most significant KEGG terms regardless of category
+top_kegg_terms <- kegg_comp_df %>%
+  group_by(Cluster) %>%
+  slice_min(order_by = p.adjust, n = 10) %>% 
+  pull(Description) %>%
+  unique()
+
+# 3. Prepare the matrix: Rows = Description, Columns = Cluster (Dataset)
+heatmap_data_kegg <- kegg_comp_df %>%
+  filter(Description %in% top_kegg_terms) %>%
+  select(Cluster, Description, p.adjust) %>%
+  mutate(negLogP = -log10(p.adjust)) %>%
+  select(-p.adjust) %>%
+  pivot_wider(names_from = Cluster, values_from = negLogP)
+
+# 4. Handle missing values
+heatmap_mat_kegg <- as.matrix(heatmap_data_kegg[,-1])
+rownames(heatmap_mat_kegg) <- heatmap_data_kegg$Description
+heatmap_mat_kegg[is.na(heatmap_mat_kegg)] <- 0
+
+# 5. Define color palette (Matching your GO style)
+col_fun = colorRamp2(c(0, 1.3, 5,max(heatmap_mat)), 
+                       c(c("grey90", "#B2EBF2", "#00BFC4", "#008B8F")))
+
+# 6. Generate Heatmap
+pdf("KEGG Pathway Comparison Between Datasets.pdf", width = 10, height = 6)
+{
+  # Wrap long KEGG pathway names
+  rownames(heatmap_mat_kegg) <- str_wrap(rownames(heatmap_mat_kegg), width = 35)
+  
+  ht_kegg <- Heatmap(
+    heatmap_mat_kegg,
+    name = "-log10(p.adjust)",
+    col = col_fun,
+    column_title = "Enriched KEGG Pathway Comparison",
+    row_names_side = "right",
+    cluster_rows = TRUE,
+    cluster_columns = FALSE,
+    show_row_dend = FALSE,
+    rect_gp = gpar(col = "gray70", lwd = 1), 
+    row_names_gp = gpar(fontsize = 8),
+    column_names_rot = 0,
+    column_names_gp = gpar(fontsize = 10, fontface = "bold"),
+    heatmap_legend_param = list(
+      title_gp = gpar(fontsize = 10, fontface = "bold")
+    )
+  )
+
+  draw(ht_kegg, heatmap_legend_side = "left")
+}
+dev.off()
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+GSEA
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+```{r}
+library(tidyverse)
+library(fgsea)
+library(msigdbr)
+library(limma)
+library(VennDiagram)
+
+# 1. Load your specific files
+df1 <- read.csv("gse16561_GSEA")
+df2 <- read.csv("gse58294_GSEA")
+df3 <- read.csv("gse22255_GSEA")
+
+# 2. Prepare Pathway Database (Hallmark sets for Humans)
+all_gene_sets <- msigdbr(species = "Homo sapiens", category = "H")
+pathways <- split(all_gene_sets$gene_symbol, all_gene_sets$gs_name)
+
+# 3. Enhanced GSEA function to handle duplicates and missing values
+run_gsea_custom <- function(data_df, group_labels) {
+  # Remove rows with empty or NA Gene Symbols
+  data_df <- data_df %>% filter(GeneSymbol != "" & !is.na(GeneSymbol))
+  
+  # Separate expression data and average duplicate gene symbols
+  expr_data <- as.matrix(data_df[, -c(1, 2)]) # Exclude ProbeID and GeneSymbol
+  rownames(expr_data) <- data_df$GeneSymbol
+  
+  # Average probes for the same gene
+  expr_data <- avereps(expr_data)
+  
+  # Linear model (Stroke vs Control)
+  design <- model.matrix(~ factor(group_labels, levels = c("Control", "Stroke")))
+  fit <- lmFit(expr_data, design)
+  fit <- eBayes(fit)
+  
+  # Extract log2FoldChange to rank genes
+  stats <- topTable(fit, coef = 2, number = Inf)
+  ranks <- stats$logFC
+  names(ranks) <- rownames(stats)
+  ranks <- sort(ranks, decreasing = TRUE)
+  
+  # Run GSEA
+  fgseaRes <- fgsea(pathways = pathways, stats = ranks, minSize = 15, maxSize = 500)
+  return(fgseaRes)
+}
+
+# 4. Corrected Group Definitions (Matching the actual sample counts in your files)
+# GSE16561: 24 Healthy vs 39 Stroke (Total 63 samples)
+groups_gse16561 <- factor(c(rep("Control", 24), rep("Stroke", 39)))
+
+# GSE58294: 23 Healthy vs 69 Stroke (Total 92 samples)
+groups_gse58294 <- factor(c(rep("Control", 23), rep("Stroke", 69)))
+
+# GSE22255: 20 Healthy vs 20 Stroke (Total 40 samples)
+groups_gse22255 <- factor(c(rep("Control", 20), rep("Stroke", 20)))
+
+# 5. Execute Analysis
+res1 <- run_gsea_custom(df1, groups_gse16561)
+res2 <- run_gsea_custom(df2, groups_gse58294)
+res3 <- run_gsea_custom(df3, groups_gse22255)
+
+# 6. Identify Overlapping Significant Pathways (padj < 0.05)
+sig1 <- res1 %>% filter(padj < 0.05) %>% pull(pathway)
+sig2 <- res2 %>% filter(padj < 0.05) %>% pull(pathway)
+sig3 <- res3 %>% filter(padj < 0.05) %>% pull(pathway)
+
+shared_all <- intersect(intersect(sig1, sig2), sig3)
+cat("Common pathways shared by all 3 datasets:\n")
+print(shared_all)
+
+# 7. Identify Shared Pathways
+shared_all <- intersect(intersect(sig1, sig2), sig3)
+cat("Common pathways shared by all 3 datasets:\n")
+print(shared_all)
+
+# 8. Display Venn Diagram in the Plots Pane
+library(grid)
+# Create the plot object
+
+{
+venn.plot <- venn.diagram(
+  x = list(GSE16561 = sig1, GSE58294 = sig2, GSE22255 = sig3),
+  filename = NULL,                 # show in plot window only
+  scaled = FALSE,                  # keep circles equal / not stretched
+  euler.d = FALSE,                 # force classic 3-circle Venn
+  disable.logging = TRUE,          # Have to make sure this is off, the package automatically creates .log files
+  fill = c("#00BFC4", "#00BFC4", "#00BFC4"),
+  alpha = c(0.2, 0.2, 0.2),
+  col = "black",
+  lwd = 2,
+  fontfamily = "sans",
+  # Category labels
+  category.names = c("GSE16561", "GSE58294", "GSE22255"),
+  cat.cex = 1.2,
+  cat.col = c("black", "black", "black"),
+  cat.fontfamily = "sans",
+  cat.dist = c(0.08, 0.08, 0.08),
+  # Margins
+  margin = 0.08,
+  main = "Shared Gene Set Enriched Pathways",
+  main.cex = 1.4,
+  main.fontfamily = "sans"
+)
+
+grid.newpage()
+grid.draw(venn.plot)
+}
+
+```
+
+```{r}
+library(patchwork) # For combining plots
+library(gridExtra)
+
+# 1. Re-extract the ranked lists (Ranks are needed for plotEnrichment)
+# We recreate them here to ensure they are available in your environment
+get_ranks <- function(data_df, group_labels) {
+  data_df <- data_df %>% filter(GeneSymbol != "" & !is.na(GeneSymbol))
+  expr_data <- as.matrix(data_df[, -c(1, 2)])
+  rownames(expr_data) <- data_df$GeneSymbol
+  expr_data <- avereps(expr_data)
+  design <- model.matrix(~ factor(group_labels, levels = c("Control", "Stroke")))
+  fit <- lmFit(expr_data, design)
+  fit <- eBayes(fit)
+  stats <- topTable(fit, coef = 2, number = Inf)
+  ranks <- stats$logFC
+  names(ranks) <- rownames(stats)
+  return(sort(ranks, decreasing = TRUE))
+}
+
+ranks1 <- get_ranks(df1, groups_gse16561)
+ranks2 <- get_ranks(df2, groups_gse58294)
+ranks3 <- get_ranks(df3, groups_gse22255)
+
+# 2. Create a Summary Table of the 7 Shared Pathways
+# This helps you look at p-values and NES side-by-side
+summary_stats <- bind_rows(
+  res1 %>% filter(pathway %in% shared_all) %>% mutate(Dataset = "GSE16561"),
+  res2 %>% filter(pathway %in% shared_all) %>% mutate(Dataset = "GSE58294"),
+  res3 %>% filter(pathway %in% shared_all) %>% mutate(Dataset = "GSE22255")
+) %>% 
+  select(Dataset, pathway, pval, padj, NES, size) %>%
+  arrange(pathway)
+
+print("Summary of Shared Pathways:")
+print(summary_stats)
+
+# 3. Generate and Display Enrichment Plots
+# This loop will create a 3-panel comparison plot for each shared pathway
+for (path in shared_all) {
+  
+  # Generate individual plots
+  p1 <- plotEnrichment(pathways[[path]], ranks1) + 
+        ggtitle(paste("GSE16561:", path)) + theme(plot.title = element_text(size=10))
+  
+  p2 <- plotEnrichment(pathways[[path]], ranks2) + 
+        ggtitle(paste("GSE58294:", path)) + theme(plot.title = element_text(size=10))
+  
+  p3 <- plotEnrichment(pathways[[path]], ranks3) + 
+        ggtitle(paste("GSE22255:", path)) + theme(plot.title = element_text(size=10))
+  
+  # Combine the three datasets for this specific pathway into one view
+  combined_plot <- p1 / p2 / p3
+  
+  # Print the plot to your R device
+  print(combined_plot)
+  
+  # Optional: Pause between plots if running in a loop
+  # readline(prompt="Press [enter] to see the next pathway...")
+}
+```
+
+```{r}
+library(tidyverse)
+library(ggplot2)
+
+# Combine shared pathway results
+summary_stats <- bind_rows(
+  res1 %>% filter(pathway %in% shared_all) %>% mutate(Dataset = "GSE16561"),
+  res2 %>% filter(pathway %in% shared_all) %>% mutate(Dataset = "GSE58294"),
+  res3 %>% filter(pathway %in% shared_all) %>% mutate(Dataset = "GSE22255")
+) %>%
+  select(Dataset, pathway, pval, padj, NES, size, leadingEdge) %>%
+  mutate(
+    pathway = factor(pathway, levels = unique(shared_all)),
+    neglog10_padj = -log10(padj + 1e-10)
+  )
+
+# Dot plot summary
+ggplot(summary_stats, aes(x = Dataset, y = pathway)) +
+  geom_point(aes(size = neglog10_padj, color = NES), alpha = 3) +
+  scale_size_continuous(name = "-log10(adj p)") +
+  scale_color_gradient2(low = "#00BFC4", mid = "white", high = "#F8766D", midpoint = 0, name = "NES") +
+  labs(
+    title = "Shared GSEA Hallmark Pathways",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_bw(base_size = 13) +
+  theme(
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    axis.text.x = element_text(size = 10, face = "bold"),
+    axis.text.y = element_text(size = 10),
+    axis.title.x = element_blank(),
+    axis.title.y = element_blank()
+  )
+```
+
+
+
+```{r}
+library(tidyverse)
+library(limma)
+library(fgsea)
+library(gridExtra)
+library(patchwork)
+library(scales)
+
+# -----------------------------
+# 1. Function to build ranked list
+# -----------------------------
+get_ranks <- function(data_df, group_labels) {
+  data_df <- data_df %>%
+    filter(GeneSymbol != "" & !is.na(GeneSymbol))
+  # Keep only expression columns
+  expr_data <- as.matrix(data_df[, -c(1, 2)])
+  rownames(expr_data) <- data_df$GeneSymbol
+
+  # Average duplicated genes
+  expr_data <- avereps(expr_data)
+  
+  # Design matrix
+  design <- model.matrix(~ factor(group_labels, levels = c("Control", "Stroke")))
+  fit <- lmFit(expr_data, design)
+  fit <- eBayes(fit)
+  stats <- topTable(fit, coef = 2, number = Inf, sort.by = "none")
+  
+  # limma
+  fit <- lmFit(expr_data, design)
+  fit <- eBayes(fit)
+  stats <- topTable(fit, coef = 2, number = Inf, sort.by = "none")
+  
+  # Ranked list for fgsea
+  ranks <- stats$logFC
+  names(ranks) <- rownames(stats)
+  sort(ranks, decreasing = TRUE)
+
+}
+
+# 2. Create ranked lists
+ranks1 <- get_ranks(df1, groups_gse16561)
+ranks2 <- get_ranks(df2, groups_gse58294)
+ranks3 <- get_ranks(df3, groups_gse22255)
+
+get_gsea_label <- function(res_df, pathway_name) {
+  row <- res_df %>% filter(pathway == pathway_name)
+  
+  if (nrow(row) == 0) return("ES = NA\nP = NA")
+  
+  es_val <- round(row$ES[1], 2)
+  p_txt <- ifelse(row$pval[1] < 0.001, "< 0.001", paste0("= ", signif(row$pval[1], 3)))
+  
+  paste0("ES = ", es_val, "\nP ", p_txt)
+}
+
+# -----------------------------
+# 3. Nice pathway labels
+# -----------------------------
+pretty_path <- function(x) {
+  x %>%
+    gsub("^HALLMARK_", "", .) %>%
+    gsub("_", " ", .)
+}
+
+# -----------------------------
+# 4. Function to extract ES / p-value label from fgsea result table
+# -----------------------------
+get_gsea_label <- function(res_df, pathway_name) {
+  row <- res_df %>% filter(pathway == pathway_name)
+  
+  if (nrow(row) == 0) {
+    return("ES = NA\nP = NA")
+  }
+  
+  es_val <- round(row$ES[1], 2)
+  
+  p_txt <- ifelse(row$pval[1] < 0.001, "< 0.001", paste0("= ", signif(row$pval[1], 3)))
+  
+  paste0("ES = ", es_val, "\nP ", p_txt)
+}
+
+
+# 5. Function to make one enrichment plot
+
+make_gsea_plot_with_strip <- function(pathway_name, ranks, res_df, dataset_name) {
+  
+  gene_set <- intersect(pathways[[pathway_name]], names(ranks))
+  if (length(gene_set) == 0) return(NULL)
+  
+  stats_vec <- ranks
+  N <- length(stats_vec)
+  
+  # hit indices
+  hits <- which(names(stats_vec) %in% gene_set)
+  hits <- sort(hits)
+  
+  # running enrichment score
+  stats_abs <- abs(stats_vec)
+  hit_weights <- stats_abs[hits]
+  NR <- sum(hit_weights)
+  Nh <- length(hits)
+  Nm <- N - Nh
+  
+  running_ES <- numeric(N)
+  hit_set <- rep(FALSE, N)
+  hit_set[hits] <- TRUE
+  
+  running_sum <- 0
+  hit_counter <- 1
+  
+  for (i in seq_len(N)) {
+    if (hit_set[i]) {
+      running_sum <- running_sum + abs(stats_vec[i]) / NR
+    } else {
+      running_sum <- running_sum - 1 / Nm
+    }
+    running_ES[i] <- running_sum
+  }
+  
+  es_df <- data.frame(
+    rank = seq_len(N),
+    ES = running_ES,
+    stat = stats_vec
+  )
+  
+  # hit tick marks
+  tick_df <- data.frame(rank = hits)
+  
+  # bottom strip
+  strip_df <- data.frame(
+    xmin = seq_len(N) - 0.5,
+    xmax = seq_len(N) + 0.5,
+    ymin = -0.10,
+    ymax = -0.06,
+    stat = stats_vec
+  )
+  
+  # label placement
+  label_text <- get_gsea_label(res_df, pathway_name)
+  y_max <- max(running_ES, na.rm = TRUE)
+  y_min <- min(running_ES, na.rm = TRUE)
+  y_range <- y_max - y_min
+  label_y <- y_max - 0.08 * y_range
+  
+  # dashed reference lines
+  max_es <- max(running_ES, na.rm = TRUE)
+  min_es <- min(running_ES, na.rm = TRUE)
+  
+  ggplot(es_df, aes(x = rank, y = ES)) +
+    # bottom up/down strip
+    geom_rect(
+      data = strip_df,
+      aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, fill = stat),
+      inherit.aes = FALSE
+    ) +
+    # hit ticks
+    geom_segment(
+      data = tick_df,
+      aes(x = rank, xend = rank, y = -0.03, yend = 0.03),
+      inherit.aes = FALSE,
+      linewidth = 0.35,
+      color = "black"
+    ) +
+    # zero line
+    geom_hline(yintercept = 0, color = "black", linewidth = 0.8) +
+    # dashed ES lines
+    geom_hline(yintercept = max_es, linetype = "dashed", color = "red", linewidth = 0.7) +
+    geom_hline(yintercept = min_es, linetype = "dashed", color = "red", linewidth = 0.7) +
+    # ES curve
+    geom_line(color = "#00E600", linewidth = 0.9) +
+    # annotation
+    annotate(
+      "text",
+      x = N * 0.92,
+      y = label_y,
+      label = label_text,
+      hjust = 1,
+      vjust = 1,
+      size = 4.5
+    ) +
+    scale_fill_gradient2(
+      low = "#00BFC4",
+      mid = "lavenderblush",
+      high = "#F8766D",
+      midpoint = 0,
+      name = "logFC"
+    ) +
+    coord_cartesian(ylim = c(min_es - 0.03, max_es + 0.03), expand = FALSE) +
+    labs(
+      title = paste0(dataset_name, ": ", pathway_name),
+      x = "rank",
+      y = "enrichment score"
+    ) +
+    theme_classic(base_size = 13) +
+    theme(
+      legend.position = "bottom",
+      plot.title = element_text(size = 16, face = "bold"),
+      axis.title = element_text(size = 14),
+      axis.text = element_text(size = 11),
+      panel.border = element_rect(color = "black", fill = NA, linewidth = 0.8),
+      plot.margin = margin(10, 10, 10, 10)
+    ) +
+    guides(fill = guide_colorbar(
+      title.position = "top",
+      barwidth = unit(6, "cm"),
+      barheight = unit(0.35, "cm")
+    ))
+}
+
+# 6. Generate all 21 plots
+
+all_gsea_plots <- list()
+
+for (path in shared_all) {
+  all_gsea_plots[[paste0(path, "_GSE16561")]] <- make_gsea_plot_with_strip(path, ranks1, res1, "GSE16561")
+  all_gsea_plots[[paste0(path, "_GSE58294")]] <- make_gsea_plot_with_strip(path, ranks2, res2, "GSE58294")
+  all_gsea_plots[[paste0(path, "_GSE22255")]] <- make_gsea_plot_with_strip(path, ranks3, res3, "GSE22255")
+}
+
+# Creating a seperate folder with all 21 plots
+dir.create("GSEA_21_plots_with_strip", showWarnings = FALSE)
+
+for (nm in names(all_gsea_plots)) {
+  ggsave(
+    filename = paste0("GSEA_21_plots_with_strip/", nm, ".pdf"),
+    plot = all_gsea_plots[[nm]],
+    width = 9,
+    height = 6,
+    dpi = 300
+  )
+}
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Comparing the results to Amini et al. (3hr)
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+```{r}
+library(VennDiagram)
+library(grid)
+
+# --- Read file 1: Amini_DEG_3hrs.csv ---
+# Use check.names = FALSE to keep the spaces in "Gene Symbol"
+amini3 <- read.csv("Amini_DEG_3hrs.csv", skip = 5, stringsAsFactors = FALSE, check.names = FALSE)
+
+# --- Read file 2: overlapping_DEGs.csv ---
+overlap <- read.csv("overlapping_DEGs.csv", stringsAsFactors = FALSE)
+
+# --- Clean and Normalize gene lists ---
+# 1. Access correctly (using "Gene Symbol" or Gene.Symbol)
+# 2. Trim whitespace and convert to Uppercase for matching
+genes1 <- unique(toupper(trimws(na.omit(amini3$"Gene Symbol"))))
+genes1 <- genes1[genes1 != ""]
+
+# Use the column name "x" as per your script
+genes2 <- unique(toupper(trimws(na.omit(overlap$x))))
+genes2 <- genes2[genes2 != ""]
+
+pdf("Shared_DEGs_3hr_MajidiVsAmini.pdf", width = 10, height = 6)
+# --- Start fresh plotting page ---
+grid.newpage()
+# --- Draw 2-set Venn diagram ---
+venn.plot <- draw.pairwise.venn(
+  area1 = length(genes1),
+  area2 = length(genes2),
+  cross.area = length(intersect(genes1, genes2)),
+  category = c("Amini DEG 3 hrs", "Majidi Meta DEG"),
+  
+  scaled = FALSE,
+  fill = c("#00BFC4", "#00BFC4"), # Using different colors for clarity
+  alpha = c(0.1, 0.1),
+  col = c("black", "black"),
+  lwd = 2,
+  main = "Shared DEGs at 3hr (Majidi vs Amini)",
+  
+  cex = 1.3,
+  fontfamily = "sans",
+  cat.cex = 1.2,
+  cat.col = c("black", "black"),
+  cat.fontfamily = "sans",
+  
+  cat.pos = c(-20, 20),
+  cat.dist = c(0.05, 0.05)
+)
+grid.draw(venn.plot)
+
+dev.off()
+
+# Intersect to find out what is the name of the shared genes
+# Extract shared genes
+shared_genes <- intersect(genes1, genes2)
+shared_genes
+# Turn into data frame
+shared_genes_df <- data.frame(GeneSymbol = shared_genes)
+# View as table
+View(shared_genes_df)
+
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Expression Heatmap of Amini et al. overlap (3hr)
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(stringr)
+
+amini5 <- read.csv(
+  "Amini_DEG_3hrs.csv",
+  skip = 5,
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+overlap <- read.csv("overlapping_DEGs.csv", stringsAsFactors = FALSE)
+
+genes1 <- unique(toupper(trimws(na.omit(amini5$`Gene Symbol`))))
+genes1 <- genes1[genes1 != ""]
+
+genes2 <- unique(toupper(trimws(na.omit(overlap$x))))
+genes2 <- genes2[genes2 != ""]
+
+shared_genes <- intersect(genes1, genes2)
+
+cat("Amini Genes:", length(genes1), "\n")
+cat("Overlap Genes:", length(genes2), "\n")
+cat("Common Genes:", length(shared_genes), "\n")
+print(sort(shared_genes))
+
+# =========================================================
+# 3. Clean the imported Amini dataframe
+#    keep only the first 6 useful columns
+# =========================================================
+amini5_clean <- amini5[, 1:6]
+
+colnames(amini5_clean) <- c(
+  "Probeset",
+  "GeneSymbol",
+  "pvalue",
+  "padj",
+  "logFC",
+  "Description"
+)
+
+amini5_clean <- amini5_clean %>%
+  mutate(
+    GeneSymbol = toupper(trimws(GeneSymbol)),
+    Description = trimws(Description),
+    logFC = suppressWarnings(as.numeric(logFC))
+  ) %>%
+  filter(
+    !is.na(GeneSymbol),
+    GeneSymbol != "",
+    GeneSymbol != "GENE SYMBOL"   # remove repeated header rows that got imported as data
+  )
+
+# =========================================================
+# 4. Keep only the overlapping genes
+# =========================================================
+amini_overlap <- amini5_clean %>%
+  filter(GeneSymbol %in% genes2)
+
+cat("Rows for overlapping genes:", nrow(amini_overlap), "\n")
+print(sort(unique(amini_overlap$GeneSymbol)))
+
+# =========================================================
+# 5. Derive the comparison type from the Description column
+# =========================================================
+amini_overlap <- amini_overlap %>%
+  mutate(
+    Comparison = case_when(
+      str_detect(Description, regex("Poor down vs Control|Poor up vs Control", ignore_case = TRUE)) ~ "Poor vs Control",
+      str_detect(Description, regex("Good down vs Control|Good up vs Control", ignore_case = TRUE)) ~ "Good vs Control",
+      str_detect(Description, regex("Poor down vs Good|Poor up vs Good", ignore_case = TRUE)) ~ "Poor vs Good",
+      TRUE ~ "Other"
+    )
+  )
+
+# Check what was found
+table(amini_overlap$Comparison, useNA = "ifany")
+
+# =========================================================
+# 6. Collapse duplicate probesets
+#    keep the row with the largest absolute logFC
+# =========================================================
+amini_gene_level <- amini_overlap %>%
+  group_by(GeneSymbol, Comparison) %>%
+  slice_max(order_by = abs(logFC), n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+print(amini_gene_level)
+
+# =========================================================
+# 7. Build plotting table
+# =========================================================
+all_comparisons <- c("Poor vs Control", "Good vs Control", "Poor vs Good")
+all_genes <- sort(genes2)
+
+plot_df <- expand.grid(
+  GeneSymbol = all_genes,
+  Comparison = all_comparisons,
+  stringsAsFactors = FALSE
+) %>%
+  left_join(amini_gene_level, by = c("GeneSymbol", "Comparison"))
+
+# order genes by mean logFC
+gene_order <- plot_df %>%
+  group_by(GeneSymbol) %>%
+  summarize(mean_logFC = mean(logFC, na.rm = TRUE), .groups = "drop") %>%
+  arrange(mean_logFC) %>%
+  pull(GeneSymbol)
+
+# order genes alphabetically
+plot_df$GeneSymbol <- factor(plot_df$GeneSymbol, levels = rev(sort(unique(all_genes))))
+plot_df$Comparison <- factor(plot_df$Comparison, levels = all_comparisons)
+
+# =========================================================
+# 8. Heatmap of expression
+# =========================================================
+pdf("3hr - Expression Majidi DEG vs Amini DEG.pdf", width = 7, height = 8)
+
+p_heat <- ggplot(plot_df, aes(x = Comparison, y = GeneSymbol, fill = logFC)) +
+  geom_tile(color = "grey70", linewidth = 0.3) +
+  scale_fill_gradient2(
+    low = "#FFE2DE",
+    mid = "#FFB0A8",
+    high = "#F8766D",
+    midpoint = 0,
+    na.value = "grey95",
+    name = "logFC"
+  ) +
+  labs(
+    title = "Expression of the Overlap in Majidi DEG vs Amini DEG",
+    subtitle = "3 hrs post-stroke",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(angle = 35, hjust = 1),
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5)
+  )
+
+print(p_heat)
+dev.off()
+
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Comparing the results to Amini et al. (5hr)
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+```{r}
+library(VennDiagram)
+library(grid)
+
+# --- Read file 1: Amini_DEG_3hrs.csv ---
+# Use check.names = FALSE to keep the spaces in "Gene Symbol"
+amini5 <- read.csv("Amini_DEG_5hrs.csv", skip = 5, stringsAsFactors = FALSE, check.names = FALSE)
+
+# --- Read file 2: overlapping_DEGs.csv ---
+overlap <- read.csv("overlapping_DEGs.csv", stringsAsFactors = FALSE)
+
+# --- Clean and Normalize gene lists ---
+# 1. Access correctly (using "Gene Symbol" or Gene.Symbol)
+# 2. Trim whitespace and convert to Uppercase for matching
+genes1 <- unique(toupper(trimws(na.omit(amini5$"Gene Symbol"))))
+genes1 <- genes1[genes1 != ""]
+
+# Use the column name "x" as per your script
+genes2 <- unique(toupper(trimws(na.omit(overlap$x))))
+genes2 <- genes2[genes2 != ""]
+
+# Check lengths in console to verify
+cat("Amini Genes:", length(genes1), "\n")
+cat("Overlap Genes:", length(genes2), "\n")
+cat("Common Genes:", length(intersect(genes1, genes2)), "\n")
+
+pdf("Shared_DEGs_5hr_MajidiVsAmini.pdf", width = 10, height = 6)
+# --- Start fresh plotting page ---
+grid.newpage()
+# --- Draw 2-set Venn diagram ---
+venn.plot <- draw.pairwise.venn(
+  area1 = length(genes1),
+  area2 = length(genes2),
+  cross.area = length(intersect(genes1, genes2)),
+  category = c("Amini DEG 5 hrs", "Majidi Meta DEG"),
+  
+  scaled = FALSE,
+  fill = c("#00BFC4", "#00BFC4"), # Using different colors for clarity
+  alpha = c(0.1, 0.1),
+  col = c("black", "black"),
+  lwd = 2,
+  main = "Shared DEGs at 5hr (Majidi vs Amini)",
+  
+  cex = 1.3,
+  fontfamily = "sans",
+  cat.cex = 1.2,
+  cat.col = c("black", "black"),
+  cat.fontfamily = "sans",
+  
+  cat.pos = c(-20, 20),
+  cat.dist = c(0.05, 0.05)
+)
+grid.draw(venn.plot)
+
+dev.off()
+
+# Intersect to find out what is the name of the shared genes
+# Extract shared genes
+shared_genes <- intersect(genes1, genes2)
+
+# See them in console
+shared_genes
+
+# Turn into data frame
+shared_genes_df <- data.frame(GeneSymbol = shared_genes)
+
+# View as table
+View(shared_genes_df)
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Expression Heatmap of Amini et al. overlap (5hr)
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(stringr)
+
+amini5 <- read.csv(
+  "Amini_DEG_5hrs.csv",
+  skip = 5,
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+overlap <- read.csv("overlapping_DEGs.csv", stringsAsFactors = FALSE)
+
+genes1 <- unique(toupper(trimws(na.omit(amini5$`Gene Symbol`))))
+genes1 <- genes1[genes1 != ""]
+
+genes2 <- unique(toupper(trimws(na.omit(overlap$x))))
+genes2 <- genes2[genes2 != ""]
+
+shared_genes <- intersect(genes1, genes2)
+
+cat("Amini Genes:", length(genes1), "\n")
+cat("Overlap Genes:", length(genes2), "\n")
+cat("Common Genes:", length(shared_genes), "\n")
+print(sort(shared_genes))
+
+# =========================================================
+# 3. Clean the imported Amini dataframe
+#    keep only the first 6 useful columns
+# =========================================================
+amini5_clean <- amini5[, 1:6]
+
+colnames(amini5_clean) <- c(
+  "Probeset",
+  "GeneSymbol",
+  "pvalue",
+  "padj",
+  "logFC",
+  "Description"
+)
+
+amini5_clean <- amini5_clean %>%
+  mutate(
+    GeneSymbol = toupper(trimws(GeneSymbol)),
+    Description = trimws(Description),
+    logFC = suppressWarnings(as.numeric(logFC))
+  ) %>%
+  filter(
+    !is.na(GeneSymbol),
+    GeneSymbol != "",
+    GeneSymbol != "GENE SYMBOL"   # remove repeated header rows that got imported as data
+  )
+
+# =========================================================
+# 4. Keep only the overlapping genes
+# =========================================================
+amini_overlap <- amini5_clean %>%
+  filter(GeneSymbol %in% genes2)
+
+cat("Rows for overlapping genes:", nrow(amini_overlap), "\n")
+print(sort(unique(amini_overlap$GeneSymbol)))
+
+# =========================================================
+# 5. Derive the comparison type from the Description column
+# =========================================================
+amini_overlap <- amini_overlap %>%
+  mutate(
+    Comparison = case_when(
+      str_detect(Description, regex("Poor down vs Control|Poor up vs Control", ignore_case = TRUE)) ~ "Poor vs Control",
+      str_detect(Description, regex("Good down vs Control|Good up vs Control", ignore_case = TRUE)) ~ "Good vs Control",
+      str_detect(Description, regex("Poor down vs Good|Poor up vs Good", ignore_case = TRUE)) ~ "Poor vs Good",
+      TRUE ~ "Other"
+    )
+  )
+
+# Check what was found
+table(amini_overlap$Comparison, useNA = "ifany")
+
+# =========================================================
+# 6. Collapse duplicate probesets
+#    keep the row with the largest absolute logFC
+# =========================================================
+amini_gene_level <- amini_overlap %>%
+  group_by(GeneSymbol, Comparison) %>%
+  slice_max(order_by = abs(logFC), n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+print(amini_gene_level)
+
+# =========================================================
+# 7. Build plotting table
+# =========================================================
+all_comparisons <- c("Poor vs Control", "Good vs Control", "Poor vs Good")
+all_genes <- sort(genes2)
+
+plot_df <- expand.grid(
+  GeneSymbol = all_genes,
+  Comparison = all_comparisons,
+  stringsAsFactors = FALSE
+) %>%
+  left_join(amini_gene_level, by = c("GeneSymbol", "Comparison"))
+
+# order genes by mean logFC
+gene_order <- plot_df %>%
+  group_by(GeneSymbol) %>%
+  summarize(mean_logFC = mean(logFC, na.rm = TRUE), .groups = "drop") %>%
+  arrange(mean_logFC) %>%
+  pull(GeneSymbol)
+
+# order genes alphabetically
+plot_df$GeneSymbol <- factor(plot_df$GeneSymbol, levels = rev(sort(unique(all_genes))))
+plot_df$Comparison <- factor(plot_df$Comparison, levels = all_comparisons)
+
+# =========================================================
+# 8. Heatmap of expression
+# =========================================================
+pdf("5hr - Expression Majidi DEG vs Amini DEG.pdf", width = 7, height = 8)
+
+p_heat <- ggplot(plot_df, aes(x = Comparison, y = GeneSymbol, fill = logFC)) +
+  geom_tile(color = "grey70", linewidth = 0.3) +
+  scale_fill_gradient2(
+    low = "#FFE2DE",
+    mid = "#FFB0A8",
+    high = "#F8766D",
+    midpoint = 0,
+    na.value = "grey95",
+    name = "logFC"
+  ) +
+  labs(
+    title = "Expression of the Overlap in Majidi DEG vs Amini DEG",
+    subtitle = "5 hrs post-stroke",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(angle = 35, hjust = 1),
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5)
+  )
+
+print(p_heat)
+dev.off()
+
+
+```
+
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Comparing the results to Amini et al. (24hr)
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+```{r}
+library(VennDiagram)
+library(grid)
+
+# --- Read file 1: Amini_DEG_3hrs.csv ---
+# Use check.names = FALSE to keep the spaces in "Gene Symbol"
+amini24 <- read.csv("Amini_DEG_24hrs.csv", skip = 5, stringsAsFactors = FALSE, check.names = FALSE)
+
+# --- Read file 2: overlapping_DEGs.csv ---
+overlap <- read.csv("overlapping_DEGs.csv", stringsAsFactors = FALSE)
+
+# --- Clean and Normalize gene lists ---
+# 1. Access correctly (using "Gene Symbol" or Gene.Symbol)
+# 2. Trim whitespace and convert to Uppercase for matching
+genes1 <- unique(toupper(trimws(na.omit(amini24$"Gene Symbol"))))
+genes1 <- genes1[genes1 != ""]
+
+# Use the column name "x" as per your script
+genes2 <- unique(toupper(trimws(na.omit(overlap$x))))
+genes2 <- genes2[genes2 != ""]
+
+# Check lengths in console to verify
+cat("Amini Genes:", length(genes1), "\n")
+cat("Overlap Genes:", length(genes2), "\n")
+cat("Common Genes:", length(intersect(genes1, genes2)), "\n")
+
+pdf("Shared_DEGs_24hr_MajidiVsAmini.pdf", width = 10, height = 6)
+# --- Start fresh plotting page ---
+grid.newpage()
+# --- Draw 2-set Venn diagram ---
+venn.plot <- draw.pairwise.venn(
+  area1 = length(genes1),
+  area2 = length(genes2),
+  cross.area = length(intersect(genes1, genes2)),
+  category = c("Amini DEG 24 hrs", "Majidi Meta DEG"),
+  
+  scaled = FALSE,
+  fill = c("#00BFC4", "#00BFC4"), # Using different colors for clarity
+  alpha = c(0.1, 0.1),
+  col = c("black", "black"),
+  lwd = 2,
+  main = "Shared DEGs at 24hr (Majidi vs Amini)",
+  
+  cex = 1.3,
+  fontfamily = "sans",
+  cat.cex = 1.2,
+  cat.col = c("black", "black"),
+  cat.fontfamily = "sans",
+  
+  cat.pos = c(-20, 20),
+  cat.dist = c(0.05, 0.05)
+)
+grid.draw(venn.plot)
+
+dev.off()
+
+# Intersect to find out what is the name of the shared genes
+# Extract shared genes
+shared_genes <- intersect(genes1, genes2)
+
+# See them in console
+shared_genes
+
+# Turn into data frame
+shared_genes_df <- data.frame(GeneSymbol = shared_genes)
+
+# View as table
+View(shared_genes_df)
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Expression Heatmap of Amini et al. overlap (24hr)
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(stringr)
+
+amini5 <- read.csv(
+  "Amini_DEG_24hrs.csv",
+  skip = 5,
+  stringsAsFactors = FALSE,
+  check.names = FALSE
+)
+overlap <- read.csv("overlapping_DEGs.csv", stringsAsFactors = FALSE)
+
+genes1 <- unique(toupper(trimws(na.omit(amini5$`Gene Symbol`))))
+genes1 <- genes1[genes1 != ""]
+
+genes2 <- unique(toupper(trimws(na.omit(overlap$x))))
+genes2 <- genes2[genes2 != ""]
+
+shared_genes <- intersect(genes1, genes2)
+
+cat("Amini Genes:", length(genes1), "\n")
+cat("Overlap Genes:", length(genes2), "\n")
+cat("Common Genes:", length(shared_genes), "\n")
+print(sort(shared_genes))
+
+# =========================================================
+# 3. Clean the imported Amini dataframe
+#    keep only the first 6 useful columns
+# =========================================================
+amini5_clean <- amini5[, 1:6]
+
+colnames(amini5_clean) <- c(
+  "Probeset",
+  "GeneSymbol",
+  "pvalue",
+  "padj",
+  "logFC",
+  "Description"
+)
+
+amini5_clean <- amini5_clean %>%
+  mutate(
+    GeneSymbol = toupper(trimws(GeneSymbol)),
+    Description = trimws(Description),
+    logFC = suppressWarnings(as.numeric(logFC))
+  ) %>%
+  filter(
+    !is.na(GeneSymbol),
+    GeneSymbol != "",
+    GeneSymbol != "GENE SYMBOL"   # remove repeated header rows that got imported as data
+  )
+
+# =========================================================
+# 4. Keep only the overlapping genes
+# =========================================================
+amini_overlap <- amini5_clean %>%
+  filter(GeneSymbol %in% genes2)
+
+cat("Rows for overlapping genes:", nrow(amini_overlap), "\n")
+print(sort(unique(amini_overlap$GeneSymbol)))
+
+# =========================================================
+# 5. Derive the comparison type from the Description column
+# =========================================================
+amini_overlap <- amini_overlap %>%
+  mutate(
+    Comparison = case_when(
+      str_detect(Description, regex("Poor down vs Control|Poor up vs Control", ignore_case = TRUE)) ~ "Poor vs Control",
+      str_detect(Description, regex("Good down vs Control|Good up vs Control", ignore_case = TRUE)) ~ "Good vs Control",
+      str_detect(Description, regex("Poor down vs Good|Poor up vs Good", ignore_case = TRUE)) ~ "Poor vs Good",
+      TRUE ~ "Other"
+    )
+  )
+
+# Check what was found
+table(amini_overlap$Comparison, useNA = "ifany")
+
+# =========================================================
+# 6. Collapse duplicate probesets
+#    keep the row with the largest absolute logFC
+# =========================================================
+amini_gene_level <- amini_overlap %>%
+  group_by(GeneSymbol, Comparison) %>%
+  slice_max(order_by = abs(logFC), n = 1, with_ties = FALSE) %>%
+  ungroup()
+
+print(amini_gene_level)
+
+# =========================================================
+# 7. Build plotting table
+# =========================================================
+all_comparisons <- c("Poor vs Control", "Good vs Control", "Poor vs Good")
+all_genes <- sort(genes2)
+
+plot_df <- expand.grid(
+  GeneSymbol = all_genes,
+  Comparison = all_comparisons,
+  stringsAsFactors = FALSE
+) %>%
+  left_join(amini_gene_level, by = c("GeneSymbol", "Comparison"))
+
+# order genes by mean logFC
+gene_order <- plot_df %>%
+  group_by(GeneSymbol) %>%
+  summarize(mean_logFC = mean(logFC, na.rm = TRUE), .groups = "drop") %>%
+  arrange(mean_logFC) %>%
+  pull(GeneSymbol)
+
+# order genes alphabetically
+plot_df$GeneSymbol <- factor(plot_df$GeneSymbol, levels = rev(sort(unique(all_genes))))
+plot_df$Comparison <- factor(plot_df$Comparison, levels = all_comparisons)
+
+# =========================================================
+# 8. Heatmap of expression
+# =========================================================
+pdf("24hr - Expression Majidi DEG vs Amini DEG.pdf", width = 7, height = 8)
+
+p_heat <- ggplot(plot_df, aes(x = Comparison, y = GeneSymbol, fill = logFC)) +
+  geom_tile(color = "grey70", linewidth = 0.3) +
+  scale_fill_gradient2(
+    low = "#FFE2DE",
+    mid = "#FFB0A8",
+    high = "#F8766D",
+    midpoint = 0,
+    na.value = "grey95",
+    name = "logFC"
+  ) +
+  labs(
+    title = "Expression of the Overlap in Majidi DEG vs Amini DEG",
+    subtitle = "24 hrs post-stroke",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(angle = 35, hjust = 1),
+    plot.title = element_text(face = "bold", hjust = 0.5),
+    plot.subtitle = element_text(hjust = 0.5)
+  )
+
+print(p_heat)
+dev.off()
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+*** Expression Heatmap of Amini et al. overlap (at all time points)
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(stringr)
+
+# -----------------------------
+# 1. Read files
+# -----------------------------
+amini3  <- read.csv("Amini_DEG_3hrs.csv",  skip = 5, stringsAsFactors = FALSE, check.names = FALSE)
+amini5  <- read.csv("Amini_DEG_5hrs.csv",  skip = 5, stringsAsFactors = FALSE, check.names = FALSE)
+amini24 <- read.csv("Amini_DEG_24hrs.csv", skip = 5, stringsAsFactors = FALSE, check.names = FALSE)
+
+meta_deg <- read.csv("overlapping_DEGs.csv", stringsAsFactors = FALSE)
+
+# -----------------------------
+# 2. Clean meta-analysis DEG list
+# -----------------------------
+meta_genes <- meta_deg %>%
+  transmute(GeneSymbol = toupper(trimws(x))) %>%
+  filter(!is.na(GeneSymbol), GeneSymbol != "") %>%
+  distinct()
+
+# -----------------------------
+# 3. Function to clean each Amini file
+# -----------------------------
+clean_amini <- function(df, time_label) {
+  
+  # remove columns with blank/NA names
+  keep_names <- !is.na(names(df)) & names(df) != ""
+  df <- df[, keep_names, drop = FALSE]
+  
+  # keep only the columns we actually need
+  df <- df[, c("Gene Symbol", "Fold-Change(Poor vs. Control)"), drop = FALSE]
+  
+  df %>%
+    mutate(
+      GeneSymbol = toupper(trimws(`Gene Symbol`)),
+      logFC = as.numeric(`Fold-Change(Poor vs. Control)`)
+    ) %>%
+    select(GeneSymbol, logFC) %>%
+    filter(!is.na(GeneSymbol), GeneSymbol != "") %>%
+    group_by(GeneSymbol) %>%
+    summarise(
+      logFC = mean(logFC, na.rm = TRUE),
+      .groups = "drop"
+    ) %>%
+    mutate(TimePoint = time_label)
+}
+
+deg3  <- clean_amini(amini3,  "3 hrs")
+deg5  <- clean_amini(amini5,  "5 hrs")
+deg24 <- clean_amini(amini24, "24 hrs")
+
+# -----------------------------
+# 4. Combine all time points
+# -----------------------------
+amini_all <- bind_rows(deg3, deg5, deg24)
+
+# -----------------------------
+# 5. Keep only your meta-analysis genes
+# -----------------------------
+plot_df <- expand.grid(
+  GeneSymbol = meta_genes$GeneSymbol,
+  TimePoint = c("3 hrs", "5 hrs", "24 hrs"),
+  stringsAsFactors = FALSE
+) %>%
+  left_join(amini_all, by = c("GeneSymbol", "TimePoint"))
+
+# -----------------------------
+# 6. Count in how many time points each gene appears
+# -----------------------------
+gene_presence <- plot_df %>%
+  group_by(GeneSymbol) %>%
+  summarise(
+    n_timepoints = sum(!is.na(logFC)),
+    .groups = "drop"
+  )
+
+plot_df <- plot_df %>%
+  left_join(gene_presence, by = "GeneSymbol")
+
+# -----------------------------
+# 7. Order genes
+# -----------------------------
+gene_order <- gene_presence %>%
+  arrange(desc(n_timepoints), GeneSymbol) %>%
+  pull(GeneSymbol)
+
+plot_df$GeneSymbol <- factor(plot_df$GeneSymbol, levels = rev(sort(unique(gene_order))))
+plot_df$TimePoint  <- factor(plot_df$TimePoint, levels = c("3 hrs", "5 hrs", "24 hrs"))
+
+# -----------------------------
+# 8. Tile plot
+# -----------------------------
+pdf("Meta-analysis DEGs Across Amini Time Points.pdf", width = 7, height = 8)
+p_time <- ggplot(plot_df, aes(x = TimePoint, y = GeneSymbol, fill = logFC)) +
+  geom_tile(color = "grey70", linewidth = 0.35) +
+  scale_fill_gradient2(
+    low = "#FFE2DE",
+    mid = "#FFB0A8",
+    high = "#F8766D",
+    midpoint = 0,
+    na.value = "grey95",
+    name = "logFC"
+  ) +
+  labs(
+    title = "Meta-analysis DEGs Across Amini Time Points",
+    subtitle = "Expression Based Overlap",
+    x = NULL,
+    y = NULL
+  ) +
+  theme_minimal(base_size = 13) +
+  theme(
+    panel.grid = element_blank(),
+    axis.text.x = element_text(face = "bold"),
+    axis.text.y = element_text(size = 10),
+    plot.title = element_text(hjust = 0.5, face = "bold"),
+    plot.subtitle = element_text(hjust = 0.5)
+  )
+
+print(p_time)
+dev.off()
+
+```
+
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Comparing the results to Amini et al. (3hr Hub genes)
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+```{r}
+library(VennDiagram)
+library(grid)
+
+# --- Read file 1: Amini_DEG_3hrs.csv ---
+# Use check.names = FALSE to keep the spaces in "Gene Symbol"
+aminihub <- read.csv("Amini_HubGenes_3hr.csv", stringsAsFactors = FALSE, check.names = FALSE)
+
+# --- Read file 2: overlapping_DEGs.csv ---
+overlap <- read.csv("overlapping_DEGs.csv", stringsAsFactors = FALSE)
+
+# --- Clean and Normalize gene lists ---
+# 1. Access correctly (using "Gene Symbol" or Gene.Symbol)
+# 2. Trim whitespace and convert to Uppercase for matching
+genes1 <- unique(toupper(trimws(na.omit(aminihub$Gene))))
+genes1 <- genes1[genes1 != ""]
+
+# Use the column name "x" as per your script
+genes2 <- unique(toupper(trimws(na.omit(overlap$x))))
+genes2 <- genes2[genes2 != ""]
+
+# Check lengths in console to verify
+cat("Amini Hub Genes (unique):", length(genes1), "\n")
+cat("Overlap Genes (unique):", length(genes2), "\n")
+cat("Common Genes:", length(intersect(genes1, genes2)), "\n")
+
+pdf("Shared_Majidi_DEGs_and_Amini Hub_3hrs.pdf", width = 10, height = 6)
+# --- Start fresh plotting page ---
+grid.newpage()
+# --- Draw 2-set Venn diagram ---
+venn.plot <- draw.pairwise.venn(
+  area1 = length(genes1),
+  area2 = length(genes2),
+  cross.area = length(intersect(genes1, genes2)),
+  category = c("Amini Hub Genes 3hr", "Majidi Meta DEG"),
+  
+  scaled = FALSE,
+  fill = c("#F8766D", "#F8766D"), # Using different colors for clarity
+  alpha = c(0.1, 0.1),
+  col = c("black", "black"),
+  lwd = 2,
+  main = "Shared Majidi DEGs and Amini Hub",
+  
+  cex = 1.3,
+  fontfamily = "sans",
+  cat.cex = 1.2,
+  cat.col = c("black", "black"),
+  cat.fontfamily = "sans",
+  
+  cat.pos = c(-20, 20),
+  cat.dist = c(0.05, 0.05)
+)
+grid.draw(venn.plot)
+
+dev.off()
+
+# Intersect to find out what is the name of the shared genes
+# Extract shared genes
+shared_genes <- intersect(genes1, genes2)
+
+# See them in console
+shared_genes
+
+# Turn into data frame
+shared_genes_df <- data.frame(GeneSymbol = shared_genes)
+
+# View as table
+View(shared_genes_df)
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Comparing the results to Amini et al. (5hr Hub genes)
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+```{r}
+library(VennDiagram)
+library(grid)
+
+# --- Read file 1: Amini_DEG_3hrs.csv ---
+# Use check.names = FALSE to keep the spaces in "Gene Symbol"
+aminihub <- read.csv("Amini_HubGenes_5hr.csv", stringsAsFactors = FALSE, check.names = FALSE)
+
+# --- Read file 2: overlapping_DEGs.csv ---
+overlap <- read.csv("overlapping_DEGs.csv", stringsAsFactors = FALSE)
+
+# --- Clean and Normalize gene lists ---
+# 1. Access correctly (using "Gene Symbol" or Gene.Symbol)
+# 2. Trim whitespace and convert to Uppercase for matching
+genes1 <- unique(toupper(trimws(na.omit(aminihub$Gene))))
+genes1 <- genes1[genes1 != ""]
+
+# Use the column name "x" as per your script
+genes2 <- unique(toupper(trimws(na.omit(overlap$x))))
+genes2 <- genes2[genes2 != ""]
+
+# Check lengths in console to verify
+cat("Amini Hub Genes (unique):", length(genes1), "\n")
+cat("Overlap Genes (unique):", length(genes2), "\n")
+cat("Common Genes:", length(intersect(genes1, genes2)), "\n")
+
+pdf("Shared_Majidi_DEGs_and_Amini Hub_5hrs.pdf", width = 10, height = 6)
+# --- Start fresh plotting page ---
+grid.newpage()
+# --- Draw 2-set Venn diagram ---
+venn.plot <- draw.pairwise.venn(
+  area1 = length(genes1),
+  area2 = length(genes2),
+  cross.area = length(intersect(genes1, genes2)),
+  category = c("Amini Hub Genes 3hr", "Majidi Meta DEG"),
+  
+  scaled = FALSE,
+  fill = c("#F8766D", "#F8766D"), # Using different colors for clarity
+  alpha = c(0.1, 0.1),
+  col = c("black", "black"),
+  lwd = 2,
+  main = "Shared Majidi DEGs and Amini Hub",
+  
+  cex = 1.3,
+  fontfamily = "sans",
+  cat.cex = 1.2,
+  cat.col = c("black", "black"),
+  cat.fontfamily = "sans",
+  
+  cat.pos = c(-20, 20),
+  cat.dist = c(0.05, 0.05)
+)
+grid.draw(venn.plot)
+
+dev.off()
+
+# Intersect to find out what is the name of the shared genes
+# Extract shared genes
+shared_genes <- intersect(genes1, genes2)
+
+# See them in console
+shared_genes
+
+# Turn into data frame
+shared_genes_df <- data.frame(GeneSymbol = shared_genes)
+
+# View as table
+View(shared_genes_df)
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Comparing the results to Amini et al. (24hr Hub genes)
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+```{r}
+library(VennDiagram)
+library(grid)
+
+# --- Read file 1: Amini_DEG_3hrs.csv ---
+# Use check.names = FALSE to keep the spaces in "Gene Symbol"
+aminihub <- read.csv("Amini_HubGenes_24hr.csv", stringsAsFactors = FALSE, check.names = FALSE)
+
+# --- Read file 2: overlapping_DEGs.csv ---
+overlap <- read.csv("overlapping_DEGs.csv", stringsAsFactors = FALSE)
+
+# --- Clean and Normalize gene lists ---
+# 1. Access correctly (using "Gene Symbol" or Gene.Symbol)
+# 2. Trim whitespace and convert to Uppercase for matching
+genes1 <- unique(toupper(trimws(na.omit(aminihub$Gene))))
+genes1 <- genes1[genes1 != ""]
+
+# Use the column name "x" as per your script
+genes2 <- unique(toupper(trimws(na.omit(overlap$x))))
+genes2 <- genes2[genes2 != ""]
+
+# Check lengths in console to verify
+cat("Amini Hub Genes (unique):", length(genes1), "\n")
+cat("Overlap Genes (unique):", length(genes2), "\n")
+cat("Common Genes:", length(intersect(genes1, genes2)), "\n")
+
+pdf("Shared_Majidi_DEGs_and_Amini Hub_5hrs.pdf", width = 10, height = 6)
+# --- Start fresh plotting page ---
+grid.newpage()
+# --- Draw 2-set Venn diagram ---
+venn.plot <- draw.pairwise.venn(
+  area1 = length(genes1),
+  area2 = length(genes2),
+  cross.area = length(intersect(genes1, genes2)),
+  category = c("Amini Hub Genes 3hr", "Majidi Meta DEG"),
+  
+  scaled = FALSE,
+  fill = c("#F8766D", "#F8766D"), # Using different colors for clarity
+  alpha = c(0.1, 0.1),
+  col = c("black", "black"),
+  lwd = 2,
+  main = "Shared Majidi DEGs and Amini Hub",
+  
+  cex = 1.3,
+  fontfamily = "sans",
+  cat.cex = 1.2,
+  cat.col = c("black", "black"),
+  cat.fontfamily = "sans",
+  
+  cat.pos = c(-20, 20),
+  cat.dist = c(0.05, 0.05)
+)
+grid.draw(venn.plot)
+
+dev.off()
+
+# Intersect to find out what is the name of the shared genes
+# Extract shared genes
+shared_genes <- intersect(genes1, genes2)
+
+# See them in console
+shared_genes
+
+# Turn into data frame
+shared_genes_df <- data.frame(GeneSymbol = shared_genes)
+
+# View as table
+View(shared_genes_df)
+```
+
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+Comparing the results to Amini et al. (Predictory genes)
+#----------------##----------------##----------------##----------------##----------------##----------------##----------------#
+
+```{r}
+library(VennDiagram)
+library(grid)
+
+# --- Read file 1: Amini_DEG_3hrs.csv ---
+# Use check.names = FALSE to keep the spaces in "Gene Symbol"
+aminipredictor <- read.csv("Amini_Prediction_table.csv", skip = 2, stringsAsFactors = FALSE)
+
+# --- Read file 2: overlapping_DEGs.csv ---
+overlap <- read.csv("overlapping_DEGs.csv", stringsAsFactors = FALSE)
+
+# --- Clean and Normalize gene lists ---
+# 1. Access correctly (using "Gene Symbol" or Gene.Symbol)
+# 2. Trim whitespace and convert to Uppercase for matching
+genes1 <- unique(toupper(trimws(na.omit(aminipredictor$GeneSymbol))))
+genes1 <- genes1[genes1 != ""]
+
+# Use the column name "x" as per your script
+genes2 <- unique(toupper(trimws(na.omit(overlap$x))))
+genes2 <- genes2[genes2 != ""]
+
+# Check lengths in console to verify
+cat("Amini Hub Genes (Found):", length(genes1), "\n")
+cat("Majidi Meta DEGs (Found):", length(genes2), "\n")
+cat("Common Genes:", length(intersect(genes1, genes2)), "\n")
+
+pdf("Shared_Majidi_DEGs_and_Amini_Predictors.pdf", width = 10, height = 6)
+# --- Start fresh plotting page ---
+grid.newpage()
+# --- Draw 2-set Venn diagram ---
+venn.plot <- draw.pairwise.venn(
+  area1 = length(genes1),
+  area2 = length(genes2),
+  cross.area = length(intersect(genes1, genes2)),
+  category = c("Amini Predictor Genes", "Majidi Meta DEG"),
+  
+  scaled = FALSE,
+  fill = c("#F8766D", "#F8766D"), # Using different colors for clarity
+  alpha = c(0.1, 0.1),
+  col = c("black", "black"),
+  lwd = 2,
+  main = "Shared Majidi DEGs and Amini Predictor",
+  
+  cex = 1.3,
+  fontfamily = "sans",
+  cat.cex = 1.2,
+  cat.col = c("black", "black"),
+  cat.fontfamily = "sans",
+  
+  cat.pos = c(-20, 20),
+  cat.dist = c(0.05, 0.05)
+)
+grid.draw(venn.plot)
+
+dev.off()
+
+# Intersect to find out what is the name of the shared genes
+# Extract shared genes
+shared_genes <- intersect(genes1, genes2)
+
+# See them in console
+shared_genes
+
+# Turn into data frame
+shared_genes_df <- data.frame(GeneSymbol = shared_genes)
+
+# View as table
+View(shared_genes_df)
+```
