@@ -1,7 +1,7 @@
 // Mini Tic-Tac-Toe Game
 // Human vs. Computer
 
-package Projects;
+package Projects.TicTacToe;
 
 import java.util.Scanner;
 // Allows the program to receive user input.

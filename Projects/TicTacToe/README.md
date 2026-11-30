@@ -24,8 +24,8 @@ The human plays **X**, and the computer plays **O**, choosing available squares 
 From the repository’s main Java folder:
 
 ```bash
-javac Projects/TicTacToe.java
-java Projects.TicTacToe
+javac Projects/TicTacToe/TicTacToe.java
+java Projects.TicTacToe.TicTacToe
 ```
 
 These commands assume the source file declares `package Projects;`.
